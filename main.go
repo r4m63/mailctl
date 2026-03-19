@@ -4,12 +4,19 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"database/sql"
+	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	osuser "os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +62,18 @@ import (
 //   MAIL_VMAIL_ROOT=/var/vmail
 //   MAIL_VMAIL_UID=5000
 //   MAIL_VMAIL_GID=5000
+//   MAIL_MX_HOST=mail.example.com
+//   MAIL_DKIM_SELECTOR=mail2026
+//   MAIL_DKIM_BITS=2048
+//   MAIL_DKIM_KEYS_ROOT=/etc/opendkim/keys
+//   MAIL_DKIM_KEY_TABLE=/etc/opendkim/KeyTable
+//   MAIL_DKIM_SIGNING_TABLE=/etc/opendkim/SigningTable
+//   MAIL_DKIM_TRUSTED_HOSTS_FILE=/etc/opendkim/TrustedHosts
+//   MAIL_DKIM_USER=opendkim
+//   MAIL_DKIM_GROUP=opendkim
+//   MAIL_DKIM_RELOAD_CMD=systemctl reload opendkim
+//   MAIL_DNS_SPF=v=spf1 mx -all
+//   MAIL_DNS_DMARC=v=DMARC1; p=none; adkim=s; aspf=s
 //
 // Build:
 //   go mod init mail-admin-tui
@@ -70,14 +89,26 @@ import (
 var _ = stdlib.GetDefaultDriver()
 
 type Config struct {
-	DBHost    string
-	DBPort    string
-	DBName    string
-	DBUser    string
-	DBPass    string
-	VmailRoot string
-	VmailUID  int
-	VmailGID  int
+	DBHost           string
+	DBPort           string
+	DBName           string
+	DBUser           string
+	DBPass           string
+	VmailRoot        string
+	VmailUID         int
+	VmailGID         int
+	MXHost           string
+	DKIMSelector     string
+	DKIMBits         int
+	DKIMKeysRoot     string
+	DKIMKeyTable     string
+	DKIMSigningTable string
+	DKIMTrustedHosts string
+	DKIMUser         string
+	DKIMGroup        string
+	DKIMReloadCmd    string
+	DNSSPF           string
+	DNSDMARC         string
 }
 
 func loadConfig() (Config, error) {
@@ -86,14 +117,26 @@ func loadConfig() (Config, error) {
 	}
 
 	return Config{
-		DBHost:    envOr("MAIL_DB_HOST", "127.0.0.1"),
-		DBPort:    envOr("MAIL_DB_PORT", "5432"),
-		DBName:    envOr("MAIL_DB_NAME", "mailserver"),
-		DBUser:    envOr("MAIL_DB_USER", "mailuser"),
-		DBPass:    envOr("MAIL_DB_PASSWORD", ""),
-		VmailRoot: envOr("MAIL_VMAIL_ROOT", "/var/vmail"),
-		VmailUID:  envOrInt("MAIL_VMAIL_UID", 5000),
-		VmailGID:  envOrInt("MAIL_VMAIL_GID", 5000),
+		DBHost:           envOr("MAIL_DB_HOST", "127.0.0.1"),
+		DBPort:           envOr("MAIL_DB_PORT", "5432"),
+		DBName:           envOr("MAIL_DB_NAME", "mailserver"),
+		DBUser:           envOr("MAIL_DB_USER", "mailuser"),
+		DBPass:           envOr("MAIL_DB_PASSWORD", ""),
+		VmailRoot:        envOr("MAIL_VMAIL_ROOT", "/var/vmail"),
+		VmailUID:         envOrInt("MAIL_VMAIL_UID", 5000),
+		VmailGID:         envOrInt("MAIL_VMAIL_GID", 5000),
+		MXHost:           envOr("MAIL_MX_HOST", ""),
+		DKIMSelector:     envOr("MAIL_DKIM_SELECTOR", "mail2026"),
+		DKIMBits:         envOrInt("MAIL_DKIM_BITS", 2048),
+		DKIMKeysRoot:     envOr("MAIL_DKIM_KEYS_ROOT", "/etc/opendkim/keys"),
+		DKIMKeyTable:     envOr("MAIL_DKIM_KEY_TABLE", "/etc/opendkim/KeyTable"),
+		DKIMSigningTable: envOr("MAIL_DKIM_SIGNING_TABLE", "/etc/opendkim/SigningTable"),
+		DKIMTrustedHosts: envOr("MAIL_DKIM_TRUSTED_HOSTS_FILE", "/etc/opendkim/TrustedHosts"),
+		DKIMUser:         envOr("MAIL_DKIM_USER", "opendkim"),
+		DKIMGroup:        envOr("MAIL_DKIM_GROUP", "opendkim"),
+		DKIMReloadCmd:    envOr("MAIL_DKIM_RELOAD_CMD", "systemctl reload opendkim"),
+		DNSSPF:           envOr("MAIL_DNS_SPF", "v=spf1 mx -all"),
+		DNSDMARC:         envOr("MAIL_DNS_DMARC", "v=DMARC1; p=none; adkim=s; aspf=s"),
 	}, nil
 }
 
@@ -239,6 +282,43 @@ type Alias struct {
 	Active      bool
 }
 
+type DomainDNS struct {
+	Domain           string
+	Selector         string
+	MXHost           string
+	PrivateKeyPath   string
+	PublicDNSPath    string
+	KeyTableLine     string
+	SigningTableLine string
+	TrustedHosts     []string
+	MXRecord         string
+	SPFRecord        string
+	DKIMRecord       string
+	DMARCRecord      string
+}
+
+func (d DomainDNS) LogString() string {
+	return strings.Join([]string{
+		fmt.Sprintf("Domain: %s", d.Domain),
+		fmt.Sprintf("DKIM selector: %s", d.Selector),
+		fmt.Sprintf("Private key: %s", d.PrivateKeyPath),
+		fmt.Sprintf("DNS export file: %s", d.PublicDNSPath),
+		"",
+		"DNS records:",
+		d.MXRecord,
+		d.SPFRecord,
+		d.DKIMRecord,
+		d.DMARCRecord,
+		"",
+		"OpenDKIM mappings:",
+		d.KeyTableLine,
+		d.SigningTableLine,
+		"",
+		"Trusted hosts:",
+		strings.Join(d.TrustedHosts, "\n"),
+	}, "\n")
+}
+
 func (a *App) findDomain(ctx context.Context, domain string) (Domain, bool, error) {
 	domain = normalizeDomain(domain)
 	var d Domain
@@ -338,6 +418,453 @@ func (a *App) ListDomains(ctx context.Context) ([]Domain, error) {
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+func selectorKey(selector, domain string) string {
+	return fmt.Sprintf("%s._domainkey.%s", selector, domain)
+}
+
+func normalizeSelector(selector string) string {
+	return strings.ToLower(strings.TrimSpace(selector))
+}
+
+func validateSelector(selector string) error {
+	selector = normalizeSelector(selector)
+	if selector == "" {
+		return errors.New("dkim selector is required")
+	}
+	for i, r := range selector {
+		isLower := r >= 'a' && r <= 'z'
+		isDigit := r >= '0' && r <= '9'
+		if !isLower && !isDigit && r != '-' && r != '_' {
+			return fmt.Errorf("invalid dkim selector: %s", selector)
+		}
+		if i == 0 && (r == '-' || r == '_') {
+			return fmt.Errorf("invalid dkim selector: %s", selector)
+		}
+	}
+	return nil
+}
+
+func parseNumericID(name, raw string) (int, error) {
+	id, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s id %q: %w", name, raw, err)
+	}
+	return id, nil
+}
+
+func lookupUserAndGroup(userName, groupName string) (int, int, error) {
+	u, err := osuser.Lookup(strings.TrimSpace(userName))
+	if err != nil {
+		return 0, 0, fmt.Errorf("lookup user %q: %w", userName, err)
+	}
+	uid, err := parseNumericID("user", u.Uid)
+	if err != nil {
+		return 0, 0, err
+	}
+	groupID := u.Gid
+	if strings.TrimSpace(groupName) != "" {
+		g, err := osuser.LookupGroup(strings.TrimSpace(groupName))
+		if err != nil {
+			return 0, 0, fmt.Errorf("lookup group %q: %w", groupName, err)
+		}
+		groupID = g.Gid
+	}
+	gid, err := parseNumericID("group", groupID)
+	if err != nil {
+		return 0, 0, err
+	}
+	return uid, gid, nil
+}
+
+func writeTextFile(path string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, perm)
+}
+
+func readTextFileIfExists(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return string(data), nil
+}
+
+func upsertTableLine(path, key, value string, perm os.FileMode) error {
+	existing, err := readTextFileIfExists(path)
+	if err != nil {
+		return err
+	}
+	newLine := fmt.Sprintf("%s %s", key, value)
+	lines := []string{}
+	if existing != "" {
+		lines = strings.Split(strings.TrimRight(existing, "\n"), "\n")
+	}
+	out := make([]string, 0, len(lines)+1)
+	found := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			out = append(out, line)
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) > 0 && fields[0] == key {
+			if !found {
+				out = append(out, newLine)
+				found = true
+			}
+			continue
+		}
+		out = append(out, line)
+	}
+	if !found {
+		out = append(out, newLine)
+	}
+	return writeTextFile(path, []byte(strings.Join(out, "\n")+"\n"), perm)
+}
+
+func removeTableLine(path, key string, perm os.FileMode) error {
+	existing, err := readTextFileIfExists(path)
+	if err != nil {
+		return err
+	}
+	if existing == "" {
+		return nil
+	}
+	lines := strings.Split(strings.TrimRight(existing, "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	removed := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			out = append(out, line)
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) > 0 && fields[0] == key {
+			removed = true
+			continue
+		}
+		out = append(out, line)
+	}
+	if !removed {
+		return nil
+	}
+	data := []byte{}
+	if len(out) > 0 {
+		data = []byte(strings.Join(out, "\n") + "\n")
+	}
+	return writeTextFile(path, data, perm)
+}
+
+func ensurePlainLines(path string, perm os.FileMode, values []string) error {
+	existing, err := readTextFileIfExists(path)
+	if err != nil {
+		return err
+	}
+	lines := []string{}
+	if existing != "" {
+		lines = strings.Split(strings.TrimRight(existing, "\n"), "\n")
+	}
+	seen := map[string]bool{}
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		seen[trimmed] = true
+	}
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		lines = append(lines, value)
+		seen[value] = true
+	}
+	if len(lines) == 0 {
+		return writeTextFile(path, []byte(""), perm)
+	}
+	return writeTextFile(path, []byte(strings.Join(lines, "\n")+"\n"), perm)
+}
+
+func generateDKIMKeyPair(bits int) ([]byte, string, error) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, bits)
+	if err != nil {
+		return nil, "", err
+	}
+	privatePEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
+	})
+	publicDER, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+	if err != nil {
+		return nil, "", err
+	}
+	return privatePEM, base64.StdEncoding.EncodeToString(publicDER), nil
+}
+
+func parsePrivateKeyPEM(data []byte) (*rsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("decode private key pem: no pem block found")
+	}
+	if block.Type == "RSA PRIVATE KEY" {
+		return x509.ParsePKCS1PrivateKey(block.Bytes)
+	}
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	privateKey, ok := key.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("private key is not rsa")
+	}
+	return privateKey, nil
+}
+
+func encodePublicKeyDKIM(privateKey *rsa.PrivateKey) (string, error) {
+	publicDER, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(publicDER), nil
+}
+
+func (a *App) dkimKeyPaths(domain string) (string, string, string) {
+	selector := normalizeSelector(a.cfg.DKIMSelector)
+	keyDir := filepath.Join(a.cfg.DKIMKeysRoot, domain)
+	privatePath := filepath.Join(keyDir, selector+".private")
+	txtPath := filepath.Join(keyDir, selector+".txt")
+	return keyDir, privatePath, txtPath
+}
+
+func (a *App) validateDKIMConfig() error {
+	if err := validateDomain(a.cfg.MXHost); err != nil {
+		return fmt.Errorf("invalid MAIL_MX_HOST: %w", err)
+	}
+	if err := validateSelector(a.cfg.DKIMSelector); err != nil {
+		return err
+	}
+	if a.cfg.DKIMBits < 1024 {
+		return fmt.Errorf("MAIL_DKIM_BITS must be at least 1024")
+	}
+	if strings.TrimSpace(a.cfg.DKIMKeysRoot) == "" {
+		return errors.New("MAIL_DKIM_KEYS_ROOT is required")
+	}
+	if strings.TrimSpace(a.cfg.DKIMKeyTable) == "" {
+		return errors.New("MAIL_DKIM_KEY_TABLE is required")
+	}
+	if strings.TrimSpace(a.cfg.DKIMSigningTable) == "" {
+		return errors.New("MAIL_DKIM_SIGNING_TABLE is required")
+	}
+	if strings.TrimSpace(a.cfg.DKIMTrustedHosts) == "" {
+		return errors.New("MAIL_DKIM_TRUSTED_HOSTS_FILE is required")
+	}
+	if strings.TrimSpace(a.cfg.DKIMUser) == "" {
+		return errors.New("MAIL_DKIM_USER is required")
+	}
+	return nil
+}
+
+func (a *App) buildDomainDNS(domain, publicKey string) (DomainDNS, error) {
+	domain = normalizeDomain(domain)
+	if err := validateDomain(domain); err != nil {
+		return DomainDNS{}, err
+	}
+	if err := a.validateDKIMConfig(); err != nil {
+		return DomainDNS{}, err
+	}
+	selector := normalizeSelector(a.cfg.DKIMSelector)
+	keyName := selectorKey(selector, domain)
+	_, privatePath, txtPath := a.dkimKeyPaths(domain)
+	return DomainDNS{
+		Domain:           domain,
+		Selector:         selector,
+		MXHost:           normalizeDomain(a.cfg.MXHost),
+		PrivateKeyPath:   privatePath,
+		PublicDNSPath:    txtPath,
+		KeyTableLine:     fmt.Sprintf("%s %s:%s:%s", keyName, domain, selector, privatePath),
+		SigningTableLine: fmt.Sprintf("*@%s %s", domain, keyName),
+		TrustedHosts:     []string{"127.0.0.1", "localhost", normalizeDomain(a.cfg.MXHost)},
+		MXRecord:         fmt.Sprintf("%s. IN MX 10 %s.", domain, normalizeDomain(a.cfg.MXHost)),
+		SPFRecord:        fmt.Sprintf("%s. IN TXT %q", domain, a.cfg.DNSSPF),
+		DKIMRecord:       fmt.Sprintf("%s. IN TXT %q", keyName, fmt.Sprintf("v=DKIM1; k=rsa; p=%s", publicKey)),
+		DMARCRecord:      fmt.Sprintf("_dmarc.%s. IN TXT %q", domain, a.cfg.DNSDMARC),
+	}, nil
+}
+
+func (a *App) chownDKIMPaths(paths ...string) error {
+	uid, gid, err := lookupUserAndGroup(a.cfg.DKIMUser, a.cfg.DKIMGroup)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if err := os.Chown(path, uid, gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) reloadOpenDKIM(ctx context.Context) error {
+	command := strings.TrimSpace(a.cfg.DKIMReloadCmd)
+	if command == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if strings.TrimSpace(string(output)) != "" {
+			return fmt.Errorf("reload opendkim: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+		return fmt.Errorf("reload opendkim: %w", err)
+	}
+	return nil
+}
+
+func (a *App) ensureDomainDKIM(ctx context.Context, domain string) (DomainDNS, error) {
+	domain = normalizeDomain(domain)
+	if err := a.validateDKIMConfig(); err != nil {
+		return DomainDNS{}, err
+	}
+	keyDir, privatePath, txtPath := a.dkimKeyPaths(domain)
+	if err := os.MkdirAll(keyDir, 0750); err != nil {
+		return DomainDNS{}, err
+	}
+
+	privatePEM, publicKey, err := generateDKIMKeyPair(a.cfg.DKIMBits)
+	if err != nil {
+		return DomainDNS{}, err
+	}
+	dns, err := a.buildDomainDNS(domain, publicKey)
+	if err != nil {
+		return DomainDNS{}, err
+	}
+
+	if err := writeTextFile(privatePath, privatePEM, 0600); err != nil {
+		return DomainDNS{}, err
+	}
+	if err := writeTextFile(txtPath, []byte(dns.DKIMRecord+"\n"), 0644); err != nil {
+		return DomainDNS{}, err
+	}
+	if err := a.chownDKIMPaths(keyDir, privatePath, txtPath); err != nil {
+		return DomainDNS{}, err
+	}
+	if err := upsertTableLine(a.cfg.DKIMKeyTable, selectorKey(dns.Selector, domain), fmt.Sprintf("%s:%s:%s", domain, dns.Selector, privatePath), 0644); err != nil {
+		return DomainDNS{}, err
+	}
+	if err := upsertTableLine(a.cfg.DKIMSigningTable, fmt.Sprintf("*@%s", domain), selectorKey(dns.Selector, domain), 0644); err != nil {
+		return DomainDNS{}, err
+	}
+	if err := ensurePlainLines(a.cfg.DKIMTrustedHosts, 0644, dns.TrustedHosts); err != nil {
+		return DomainDNS{}, err
+	}
+	if err := a.reloadOpenDKIM(ctx); err != nil {
+		return DomainDNS{}, err
+	}
+	return dns, nil
+}
+
+func (a *App) cleanupDomainDKIM(ctx context.Context, domain string) error {
+	domain = normalizeDomain(domain)
+	if err := validateDomain(domain); err != nil {
+		return err
+	}
+	if err := validateSelector(a.cfg.DKIMSelector); err != nil {
+		return err
+	}
+	if strings.TrimSpace(a.cfg.DKIMKeysRoot) == "" {
+		return errors.New("MAIL_DKIM_KEYS_ROOT is required")
+	}
+	if strings.TrimSpace(a.cfg.DKIMKeyTable) == "" {
+		return errors.New("MAIL_DKIM_KEY_TABLE is required")
+	}
+	if strings.TrimSpace(a.cfg.DKIMSigningTable) == "" {
+		return errors.New("MAIL_DKIM_SIGNING_TABLE is required")
+	}
+
+	selector := normalizeSelector(a.cfg.DKIMSelector)
+	keyDir, _, _ := a.dkimKeyPaths(domain)
+	if err := removeTableLine(a.cfg.DKIMKeyTable, selectorKey(selector, domain), 0644); err != nil {
+		return err
+	}
+	if err := removeTableLine(a.cfg.DKIMSigningTable, fmt.Sprintf("*@%s", domain), 0644); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(keyDir); err != nil {
+		return err
+	}
+	if err := a.reloadOpenDKIM(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (a *App) DomainDNS(ctx context.Context, domain string) (DomainDNS, error) {
+	domain = normalizeDomain(domain)
+	if _, found, err := a.findDomain(ctx, domain); err != nil {
+		return DomainDNS{}, err
+	} else if !found {
+		return DomainDNS{}, fmt.Errorf("domain not found: %s", domain)
+	}
+	_, privatePath, _ := a.dkimKeyPaths(domain)
+	privatePEM, err := os.ReadFile(privatePath)
+	if err != nil {
+		return DomainDNS{}, fmt.Errorf("read dkim private key %s: %w", privatePath, err)
+	}
+	privateKey, err := parsePrivateKeyPEM(privatePEM)
+	if err != nil {
+		return DomainDNS{}, err
+	}
+	publicKey, err := encodePublicKeyDKIM(privateKey)
+	if err != nil {
+		return DomainDNS{}, err
+	}
+	return a.buildDomainDNS(domain, publicKey)
+}
+
+func provisionDomain(ctx context.Context, app *App, domain string) (string, error) {
+	domain = normalizeDomain(domain)
+	if err := app.validateDKIMConfig(); err != nil {
+		return "", err
+	}
+	if err := app.AddDomain(ctx, domain); err != nil {
+		return "", err
+	}
+
+	dns, err := app.ensureDomainDKIM(ctx, domain)
+	if err != nil {
+		return fmt.Sprintf(
+			"Added domain: %s\nWarning: domain was created in DB, but DKIM provisioning failed: %v",
+			domain,
+			err,
+		), nil
+	}
+
+	return fmt.Sprintf("Added domain: %s\n\n%s", domain, dns.LogString()), nil
+}
+
+func deleteDomainAndCleanup(ctx context.Context, app *App, domain string) (string, error) {
+	domain = normalizeDomain(domain)
+	if err := app.DeleteDomain(ctx, domain); err != nil {
+		return "", err
+	}
+	if err := app.cleanupDomainDKIM(ctx, domain); err != nil {
+		return fmt.Sprintf(
+			"Deleted domain: %s\nWarning: domain was removed from DB, but DKIM cleanup failed: %v",
+			domain,
+			err,
+		), nil
+	}
+	return fmt.Sprintf("Deleted domain: %s\nDKIM keys and OpenDKIM mappings were removed.", domain), nil
 }
 
 func (a *App) AddUser(ctx context.Context, email, mailboxPath, plainPassword string) error {
@@ -1008,6 +1535,7 @@ const (
 	actionViewSettings            actionID = "view_settings"
 	actionAddDomain               actionID = "add_domain"
 	actionListDomains             actionID = "list_domains"
+	actionShowSelectedDomainDNS   actionID = "show_selected_domain_dns"
 	actionAddUser                 actionID = "add_user"
 	actionSetPassword             actionID = "set_password"
 	actionDisableUser             actionID = "disable_user"
@@ -1651,6 +2179,7 @@ func (m model) itemsForMenu(id menuID) []list.Item {
 			state = "Inactive"
 		}
 		return []list.Item{
+			menuItem{title: "DNS records", description: fmt.Sprintf("Show MX, SPF, DKIM and DMARC for %s", m.selectedDomain), action: actionShowSelectedDomainDNS, actionValues: []string{m.selectedDomain}},
 			menuItem{title: "Users", description: fmt.Sprintf("Manage users in %s", m.selectedDomain), nextMenu: menuUsers},
 			menuItem{title: "Aliases", description: fmt.Sprintf("Manage aliases in %s", m.selectedDomain), nextMenu: menuAliases},
 			menuItem{title: "Delete domain", description: fmt.Sprintf("Remove this domain (%s)", state), action: actionDeleteSelectedDomain, actionValues: []string{m.selectedDomain}},
@@ -2137,8 +2666,32 @@ func specs() map[actionID]commandSpec {
 					{"Mail root", app.cfg.VmailRoot},
 					{"Vmail UID", fmt.Sprintf("%d", app.cfg.VmailUID)},
 					{"Vmail GID", fmt.Sprintf("%d", app.cfg.VmailGID)},
+					{"MX host", app.cfg.MXHost},
+					{"DKIM selector", app.cfg.DKIMSelector},
+					{"DKIM bits", fmt.Sprintf("%d", app.cfg.DKIMBits)},
+					{"DKIM keys root", app.cfg.DKIMKeysRoot},
+					{"DKIM KeyTable", app.cfg.DKIMKeyTable},
+					{"DKIM SigningTable", app.cfg.DKIMSigningTable},
+					{"DKIM TrustedHosts", app.cfg.DKIMTrustedHosts},
+					{"DKIM user", app.cfg.DKIMUser},
+					{"DKIM group", app.cfg.DKIMGroup},
+					{"DKIM reload cmd", app.cfg.DKIMReloadCmd},
+					{"DNS SPF", app.cfg.DNSSPF},
+					{"DNS DMARC", app.cfg.DNSDMARC},
 				}
 				return viewTable, "", rows, nil
+			},
+		},
+		actionShowSelectedDomainDNS: {
+			Title:         "DNS records",
+			Description:   "Show MX, SPF, DKIM and DMARC records for the selected domain",
+			RefreshAction: actionShowSelectedDomainDNS,
+			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
+				dns, err := app.DomainDNS(ctx, v[0])
+				if err != nil {
+					return viewLog, "", nil, err
+				}
+				return viewLog, dns.LogString(), nil, nil
 			},
 		},
 		actionDeleteSelectedDomain: {
@@ -2152,8 +2705,11 @@ func specs() map[actionID]commandSpec {
 				if err := confirmDomain(v[0], v[1]); err != nil {
 					return viewLog, "", nil, err
 				}
-				err := app.DeleteDomain(ctx, v[0])
-				return viewLog, fmt.Sprintf("Deleted domain: %s", normalizeDomain(v[0])), nil, err
+				log, err := deleteDomainAndCleanup(ctx, app, v[0])
+				if err != nil {
+					return viewLog, "", nil, err
+				}
+				return viewLog, log, nil, nil
 			},
 		},
 		actionAddDomainUser: {
@@ -2327,8 +2883,11 @@ func specs() map[actionID]commandSpec {
 			RefreshAction: actionListDomains,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
 				domain := normalizeDomain(v[0])
-				err := app.AddDomain(ctx, domain)
-				return viewLog, fmt.Sprintf("Added domain: %s", domain), nil, err
+				log, err := provisionDomain(ctx, app, domain)
+				if err != nil {
+					return viewLog, "", nil, err
+				}
+				return viewLog, log, nil, nil
 			},
 		},
 		actionListDomains: {
