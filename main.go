@@ -38,7 +38,6 @@ import (
 //   set passwords
 //   add/list/delete aliases
 //   add catch-all aliases
-//   create Maildir manually
 //
 // Assumptions:
 // - PostgreSQL schema matches the one you already created.
@@ -240,18 +239,75 @@ type Alias struct {
 	Active      bool
 }
 
+func (a *App) findDomain(ctx context.Context, domain string) (Domain, bool, error) {
+	domain = normalizeDomain(domain)
+	var d Domain
+	err := a.db.QueryRowContext(ctx, `
+		SELECT id, name, active
+		FROM virtual_domains
+		WHERE name = $1
+	`, domain).Scan(&d.ID, &d.Name, &d.Active)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Domain{}, false, nil
+		}
+		return Domain{}, false, err
+	}
+	return d, true, nil
+}
+
+func (a *App) requireActiveDomain(ctx context.Context, domain string) (Domain, error) {
+	d, found, err := a.findDomain(ctx, domain)
+	if err != nil {
+		return Domain{}, err
+	}
+	if !found {
+		return Domain{}, fmt.Errorf("domain not found: %s", normalizeDomain(domain))
+	}
+	if !d.Active {
+		return Domain{}, fmt.Errorf("domain is inactive: %s", d.Name)
+	}
+	return d, nil
+}
+
+func (a *App) userExists(ctx context.Context, email string) (bool, error) {
+	email = normalizeEmail(email)
+	var exists bool
+	err := a.db.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM virtual_users
+			WHERE email = $1
+		)
+	`, email).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
 func (a *App) AddDomain(ctx context.Context, domain string) error {
+	domain = normalizeDomain(domain)
 	if err := validateDomain(domain); err != nil {
 		return err
 	}
-	_, err := a.db.ExecContext(ctx, `
+	res, err := a.db.ExecContext(ctx, `
 		INSERT INTO virtual_domains (name, active)
 		VALUES ($1, true)
+		ON CONFLICT (name) DO NOTHING
 	`, domain)
-	return err
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("domain already exists: %s", domain)
+	}
+	return nil
 }
 
 func (a *App) DeleteDomain(ctx context.Context, domain string) error {
+	domain = normalizeDomain(domain)
 	if err := validateDomain(domain); err != nil {
 		return err
 	}
@@ -285,6 +341,7 @@ func (a *App) ListDomains(ctx context.Context) ([]Domain, error) {
 }
 
 func (a *App) AddUser(ctx context.Context, email, mailboxPath, plainPassword string) error {
+	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
 		return err
 	}
@@ -292,8 +349,21 @@ func (a *App) AddUser(ctx context.Context, email, mailboxPath, plainPassword str
 		return errors.New("password is required")
 	}
 	local, domain := splitEmail(email)
+	d, err := a.requireActiveDomain(ctx, domain)
+	if err != nil {
+		return err
+	}
+	exists, err := a.userExists(ctx, email)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("user already exists: %s", email)
+	}
 	if mailboxPath == "" {
 		mailboxPath = filepath.ToSlash(filepath.Join(domain, local))
+	} else {
+		mailboxPath = filepath.ToSlash(strings.TrimSpace(mailboxPath))
 	}
 	hash, err := hashPasswordSHA512Crypt(plainPassword)
 	if err != nil {
@@ -302,14 +372,8 @@ func (a *App) AddUser(ctx context.Context, email, mailboxPath, plainPassword str
 
 	_, err = a.db.ExecContext(ctx, `
 		INSERT INTO virtual_users (domain_id, email, password, mailbox, active)
-		VALUES (
-			(SELECT id FROM virtual_domains WHERE name = $1),
-			$2,
-			$3,
-			$4,
-			true
-		)
-	`, domain, email, hash, mailboxPath)
+		VALUES ($1, $2, $3, $4, true)
+	`, d.ID, email, hash, mailboxPath)
 	if err != nil {
 		return err
 	}
@@ -317,27 +381,51 @@ func (a *App) AddUser(ctx context.Context, email, mailboxPath, plainPassword str
 }
 
 func (a *App) RenameUser(ctx context.Context, oldEmail, newEmail, newMailbox string) error {
+	oldEmail = normalizeEmail(oldEmail)
+	newEmail = normalizeEmail(newEmail)
 	if err := validateEmail(oldEmail); err != nil {
 		return err
 	}
 	if err := validateEmail(newEmail); err != nil {
 		return err
 	}
+	exists, err := a.userExists(ctx, oldEmail)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("user not found: %s", oldEmail)
+	}
+	if oldEmail != newEmail {
+		exists, err = a.userExists(ctx, newEmail)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return fmt.Errorf("user already exists: %s", newEmail)
+		}
+	}
 	_, newDomain := splitEmail(newEmail)
+	d, err := a.requireActiveDomain(ctx, newDomain)
+	if err != nil {
+		return err
+	}
 	if newMailbox == "" {
 		var oldMailbox string
 		if err := a.db.QueryRowContext(ctx, `SELECT mailbox FROM virtual_users WHERE email = $1`, oldEmail).Scan(&oldMailbox); err != nil {
 			return err
 		}
 		newMailbox = oldMailbox
+	} else {
+		newMailbox = filepath.ToSlash(strings.TrimSpace(newMailbox))
 	}
 	res, err := a.db.ExecContext(ctx, `
 		UPDATE virtual_users
-		SET domain_id = (SELECT id FROM virtual_domains WHERE name = $1),
+		SET domain_id = $1,
 			email = $2,
 			mailbox = $3
 		WHERE email = $4
-	`, newDomain, newEmail, newMailbox, oldEmail)
+	`, d.ID, newEmail, newMailbox, oldEmail)
 	if err != nil {
 		return err
 	}
@@ -349,6 +437,7 @@ func (a *App) RenameUser(ctx context.Context, oldEmail, newEmail, newMailbox str
 }
 
 func (a *App) SetPassword(ctx context.Context, email, plainPassword string) error {
+	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
 		return err
 	}
@@ -371,6 +460,7 @@ func (a *App) SetPassword(ctx context.Context, email, plainPassword string) erro
 }
 
 func (a *App) SetUserActive(ctx context.Context, email string, active bool) error {
+	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
 		return err
 	}
@@ -386,6 +476,7 @@ func (a *App) SetUserActive(ctx context.Context, email string, active bool) erro
 }
 
 func (a *App) DeleteUser(ctx context.Context, email string) error {
+	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
 		return err
 	}
@@ -401,6 +492,7 @@ func (a *App) DeleteUser(ctx context.Context, email string) error {
 }
 
 func (a *App) ShowUser(ctx context.Context, email string) (User, error) {
+	email = normalizeEmail(email)
 	if err := validateEmail(email); err != nil {
 		return User{}, err
 	}
@@ -432,6 +524,7 @@ func (a *App) ListUsers(ctx context.Context, domain string) ([]User, error) {
 	if strings.TrimSpace(domain) == "" {
 		rows, err = a.db.QueryContext(ctx, q+` ORDER BY d.name, u.email`)
 	} else {
+		domain = normalizeDomain(domain)
 		if err = validateDomain(domain); err != nil {
 			return nil, err
 		}
@@ -458,6 +551,8 @@ func (a *App) ListUsers(ctx context.Context, domain string) ([]User, error) {
 }
 
 func (a *App) AddAlias(ctx context.Context, source, destination string) error {
+	source = normalizeAliasSource(source)
+	destination = normalizeEmail(destination)
 	if err := validateAliasSource(source); err != nil {
 		return err
 	}
@@ -469,20 +564,19 @@ func (a *App) AddAlias(ctx context.Context, source, destination string) error {
 	if err := validateEmail(destination); err != nil {
 		return err
 	}
-	domain := aliasDomain(source)
-	_, err := a.db.ExecContext(ctx, `
+	d, err := a.requireActiveDomain(ctx, aliasDomain(source))
+	if err != nil {
+		return err
+	}
+	_, err = a.db.ExecContext(ctx, `
 		INSERT INTO virtual_aliases (domain_id, source, destination, active)
-		VALUES (
-			(SELECT id FROM virtual_domains WHERE name = $1),
-			$2,
-			$3,
-			true
-		)
-	`, domain, source, destination)
+		VALUES ($1, $2, $3, true)
+	`, d.ID, source, destination)
 	return err
 }
 
 func (a *App) DeleteAlias(ctx context.Context, source string) error {
+	source = normalizeAliasSource(source)
 	if err := validateAliasSource(source); err != nil {
 		return err
 	}
@@ -521,6 +615,7 @@ func (a *App) ListAliases(ctx context.Context) ([]Alias, error) {
 }
 
 func (a *App) ListAliasesByDomain(ctx context.Context, domain string) ([]Alias, error) {
+	domain = normalizeDomain(domain)
 	if err := validateDomain(domain); err != nil {
 		return nil, err
 	}
@@ -548,6 +643,8 @@ func (a *App) ListAliasesByDomain(ctx context.Context, domain string) ([]Alias, 
 }
 
 func (a *App) AddCatchAll(ctx context.Context, domain, destination string) error {
+	domain = normalizeDomain(domain)
+	destination = normalizeEmail(destination)
 	if err := validateDomain(domain); err != nil {
 		return err
 	}
@@ -558,6 +655,7 @@ func (a *App) AddCatchAll(ctx context.Context, domain, destination string) error
 }
 
 func (a *App) MkdirMaildir(ctx context.Context, email string) (string, error) {
+	email = normalizeEmail(email)
 	u, err := a.ShowUser(ctx, email)
 	if err != nil {
 		return "", err
@@ -600,12 +698,23 @@ func walkChown(root string, uid, gid int) error {
 }
 
 var (
-	emailRe  = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$`)
-	domainRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}$`)
+	emailRe = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$`)
 )
 
+func normalizeDomain(domain string) string {
+	return strings.ToLower(strings.TrimSpace(domain))
+}
+
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+func normalizeAliasSource(source string) string {
+	return strings.ToLower(strings.TrimSpace(source))
+}
+
 func validateEmail(email string) error {
-	email = strings.TrimSpace(email)
+	email = normalizeEmail(email)
 	if !emailRe.MatchString(email) {
 		return fmt.Errorf("invalid email: %s", email)
 	}
@@ -613,15 +722,123 @@ func validateEmail(email string) error {
 }
 
 func validateDomain(domain string) error {
-	domain = strings.TrimSpace(domain)
-	if !domainRe.MatchString(domain) {
+	domain = normalizeDomain(domain)
+	if domain == "" {
+		return errors.New("domain is required")
+	}
+	if len(domain) > 253 {
 		return fmt.Errorf("invalid domain: %s", domain)
 	}
+	if strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return fmt.Errorf("invalid domain: %s", domain)
+	}
+
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return fmt.Errorf("invalid domain: %s", domain)
+	}
+
+	for i, label := range labels {
+		if label == "" || len(label) > 63 {
+			return fmt.Errorf("invalid domain: %s", domain)
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return fmt.Errorf("invalid domain: %s", domain)
+		}
+
+		hasLetter := false
+		for _, r := range label {
+			isLower := r >= 'a' && r <= 'z'
+			isDigit := r >= '0' && r <= '9'
+			if isLower {
+				hasLetter = true
+			}
+			if !isLower && !isDigit && r != '-' {
+				return fmt.Errorf("invalid domain: %s", domain)
+			}
+		}
+
+		if i == len(labels)-1 && (!hasLetter || len(label) < 2) {
+			return fmt.Errorf("invalid domain: %s", domain)
+		}
+	}
+
 	return nil
 }
 
+func addedDomain(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return normalizeDomain(values[0])
+}
+
+func addedUser(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return normalizeEmail(values[0])
+}
+
+func addedDomainFromScopedUser(values []string) string {
+	if len(values) < 2 {
+		return ""
+	}
+	email, err := scopedEmail(values[1], values[0])
+	if err != nil {
+		return ""
+	}
+	_, domain := splitEmail(email)
+	return domain
+}
+
+func addedUserFromScopedUser(values []string) string {
+	if len(values) < 2 {
+		return ""
+	}
+	email, err := scopedEmail(values[1], values[0])
+	if err != nil {
+		return ""
+	}
+	return email
+}
+
+func (m *model) rememberAddedDomain(domain string) {
+	domain = normalizeDomain(domain)
+	if domain == "" {
+		return
+	}
+	m.selectedDomain = domain
+	m.selectedDomainActive = true
+	m.domainAddFocused = false
+}
+
+func (m *model) rememberAddedUser(email string) {
+	email = normalizeEmail(email)
+	if email == "" {
+		return
+	}
+	m.selectedUser = email
+	m.selectedUserActive = true
+	m.userAddFocused = false
+}
+
+func (m *model) rememberSuccessfulActionSelection() {
+	switch m.formAction {
+	case actionAddDomain:
+		m.rememberAddedDomain(addedDomain(m.lastValues))
+	case actionAddUser:
+		m.rememberAddedUser(addedUser(m.lastValues))
+		_, domain := splitEmail(addedUser(m.lastValues))
+		m.rememberAddedDomain(domain)
+	case actionAddDomainUser:
+		m.rememberAddedUser(addedUserFromScopedUser(m.lastValues))
+		m.rememberAddedDomain(addedDomainFromScopedUser(m.lastValues))
+	}
+}
+
 func validateAliasSource(source string) error {
-	source = strings.TrimSpace(source)
+	source = normalizeAliasSource(source)
 	if strings.HasPrefix(source, "@") {
 		return validateDomain(strings.TrimPrefix(source, "@"))
 	}
@@ -645,8 +862,8 @@ func aliasDomain(source string) string {
 }
 
 func scopedEmail(input, domain string) (string, error) {
-	input = strings.TrimSpace(input)
-	domain = strings.TrimSpace(domain)
+	input = normalizeEmail(input)
+	domain = normalizeDomain(domain)
 	if input == "" {
 		return "", errors.New("email is required")
 	}
@@ -668,8 +885,8 @@ func scopedEmail(input, domain string) (string, error) {
 }
 
 func scopedAliasSource(input, domain string) (string, error) {
-	input = strings.TrimSpace(input)
-	domain = strings.TrimSpace(domain)
+	input = normalizeAliasSource(input)
+	domain = normalizeDomain(domain)
 	if input == "" {
 		return "", errors.New("source is required")
 	}
@@ -693,7 +910,7 @@ func scopedAliasSource(input, domain string) (string, error) {
 }
 
 func resolvedMailbox(email, mailboxPath string) string {
-	mailbox := strings.TrimSpace(mailboxPath)
+	mailbox := filepath.ToSlash(strings.TrimSpace(mailboxPath))
 	if mailbox != "" {
 		return mailbox
 	}
@@ -701,7 +918,26 @@ func resolvedMailbox(email, mailboxPath string) string {
 	return filepath.ToSlash(filepath.Join(domain, local))
 }
 
+func confirmDomain(expected, actual string) error {
+	expected = normalizeDomain(expected)
+	actual = normalizeDomain(actual)
+	if actual != expected {
+		return fmt.Errorf("confirmation must match domain: %s", expected)
+	}
+	return nil
+}
+
+func confirmEmail(expected, actual string) error {
+	expected = normalizeEmail(expected)
+	actual = normalizeEmail(actual)
+	if actual != expected {
+		return fmt.Errorf("confirmation must match email: %s", expected)
+	}
+	return nil
+}
+
 func addUserAndCreateMaildir(ctx context.Context, app *App, email, mailboxPath, plainPassword string) (string, error) {
+	email = normalizeEmail(email)
 	mailbox := resolvedMailbox(email, mailboxPath)
 	maildir := filepath.Join(app.cfg.VmailRoot, filepath.FromSlash(mailbox), "Maildir")
 
@@ -761,6 +997,7 @@ const (
 	menuDomains  menuID = "domains"
 	menuDomain   menuID = "domain"
 	menuUsers    menuID = "users"
+	menuUser     menuID = "user"
 	menuAliases  menuID = "aliases"
 	menuSettings menuID = "settings"
 )
@@ -768,35 +1005,35 @@ const (
 type actionID string
 
 const (
-	actionViewSettings          actionID = "view_settings"
-	actionAddDomain             actionID = "add_domain"
-	actionListDomains           actionID = "list_domains"
-	actionAddUser               actionID = "add_user"
-	actionSetPassword           actionID = "set_password"
-	actionDisableUser           actionID = "disable_user"
-	actionEnableUser            actionID = "enable_user"
-	actionListUsers             actionID = "list_users"
-	actionAddAlias              actionID = "add_alias"
-	actionListAliases           actionID = "list_aliases"
-	actionDeleteAlias           actionID = "delete_alias"
-	actionDeleteUser            actionID = "delete_user"
-	actionAddCatchall           actionID = "add_catchall"
-	actionDeleteDomain          actionID = "delete_domain"
-	actionRenameUser            actionID = "rename_user"
-	actionShowUser              actionID = "show_user"
-	actionDeleteSelectedDomain  actionID = "delete_selected_domain"
-	actionListDomainUsers       actionID = "list_domain_users"
-	actionAddDomainUser         actionID = "add_domain_user"
-	actionShowDomainUser        actionID = "show_domain_user"
-	actionSetDomainUserPassword actionID = "set_domain_user_password"
-	actionDisableDomainUser     actionID = "disable_domain_user"
-	actionEnableDomainUser      actionID = "enable_domain_user"
-	actionDeleteDomainUser      actionID = "delete_domain_user"
-	actionRenameDomainUser      actionID = "rename_domain_user"
-	actionListDomainAliases     actionID = "list_domain_aliases"
-	actionAddDomainAlias        actionID = "add_domain_alias"
-	actionDeleteDomainAlias     actionID = "delete_domain_alias"
-	actionAddDomainCatchall     actionID = "add_domain_catchall"
+	actionViewSettings            actionID = "view_settings"
+	actionAddDomain               actionID = "add_domain"
+	actionListDomains             actionID = "list_domains"
+	actionAddUser                 actionID = "add_user"
+	actionSetPassword             actionID = "set_password"
+	actionDisableUser             actionID = "disable_user"
+	actionEnableUser              actionID = "enable_user"
+	actionListUsers               actionID = "list_users"
+	actionAddAlias                actionID = "add_alias"
+	actionListAliases             actionID = "list_aliases"
+	actionDeleteAlias             actionID = "delete_alias"
+	actionDeleteUser              actionID = "delete_user"
+	actionAddCatchall             actionID = "add_catchall"
+	actionDeleteDomain            actionID = "delete_domain"
+	actionRenameUser              actionID = "rename_user"
+	actionShowUser                actionID = "show_user"
+	actionDeleteSelectedDomain    actionID = "delete_selected_domain"
+	actionListDomainUsers         actionID = "list_domain_users"
+	actionAddDomainUser           actionID = "add_domain_user"
+	actionShowSelectedUser        actionID = "show_selected_user"
+	actionSetSelectedUserPassword actionID = "set_selected_user_password"
+	actionDisableSelectedUser     actionID = "disable_selected_user"
+	actionEnableSelectedUser      actionID = "enable_selected_user"
+	actionDeleteSelectedUser      actionID = "delete_selected_user"
+	actionRenameSelectedUser      actionID = "rename_selected_user"
+	actionListDomainAliases       actionID = "list_domain_aliases"
+	actionAddDomainAlias          actionID = "add_domain_alias"
+	actionDeleteDomainAlias       actionID = "delete_domain_alias"
+	actionAddDomainCatchall       actionID = "add_domain_catchall"
 )
 
 type menuItem struct {
@@ -807,6 +1044,7 @@ type menuItem struct {
 	actionValues []string
 	domainName   string
 	domainActive bool
+	userEmail    string
 }
 
 func (m menuItem) FilterValue() string { return m.title + " " + m.description }
@@ -876,6 +1114,8 @@ type model struct {
 	menuStack            []menuID
 	menu                 list.Model
 	table                table.Model
+	domainTable          table.Model
+	userTable            table.Model
 	help                 help.Model
 	spinner              spinner.Model
 	keys                 keyMap
@@ -895,6 +1135,14 @@ type model struct {
 	lastValues           []string
 	selectedDomain       string
 	selectedDomainActive bool
+	selectedUser         string
+	selectedUserActive   bool
+	domainList           []Domain
+	domainTableMessage   string
+	domainAddFocused     bool
+	userList             []User
+	userTableMessage     string
+	userAddFocused       bool
 }
 
 var (
@@ -907,10 +1155,7 @@ var (
 	inputLabel    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("111"))
 )
 
-func initialModel(app *App) model {
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
-
+func newTableModel() table.Model {
 	tbl := table.New(
 		table.WithColumns([]table.Column{{Title: "Output", Width: 80}}),
 		table.WithRows(nil),
@@ -920,16 +1165,32 @@ func initialModel(app *App) model {
 	styles.Header = styles.Header.Foreground(lipgloss.Color("212")).Bold(true)
 	styles.Selected = styles.Selected.Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Bold(true)
 	tbl.SetStyles(styles)
+	return tbl
+}
+
+func initialModel(app *App) model {
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+
+	tbl := newTableModel()
+	domainTable := newTableModel()
+	domainTable.Blur()
+	userTable := newTableModel()
+	userTable.Blur()
 
 	m := model{
-		app:        app,
-		screen:     screenMenu,
-		table:      tbl,
-		help:       help.New(),
-		spinner:    sp,
-		keys:       defaultKeyMap(),
-		status:     "Ready",
-		showSecret: map[int]bool{},
+		app:              app,
+		screen:           screenMenu,
+		table:            tbl,
+		domainTable:      domainTable,
+		userTable:        userTable,
+		help:             help.New(),
+		spinner:          sp,
+		keys:             defaultKeyMap(),
+		status:           "Ready",
+		showSecret:       map[int]bool{},
+		domainAddFocused: true,
+		userAddFocused:   true,
 	}
 	m.setMenu(menuRoot)
 	return m
@@ -946,6 +1207,11 @@ func (m model) menuLabel(id menuID) string {
 		return "Domain"
 	case menuUsers:
 		return "Users"
+	case menuUser:
+		if strings.TrimSpace(m.selectedUser) != "" {
+			return m.selectedUser
+		}
+		return "User"
 	case menuAliases:
 		return "Aliases"
 	case menuSettings:
@@ -975,33 +1241,410 @@ func (m model) loadDomains() ([]Domain, error) {
 	return m.app.ListDomains(ctx)
 }
 
+func (m model) loadUsers(domain string) ([]User, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return m.app.ListUsers(ctx, domain)
+}
+
+func (m model) domainTableColumns() []table.Column {
+	total := max(40, m.width-16)
+	nameWidth := max(26, total*75/100)
+	activeWidth := max(10, total-nameWidth)
+	return []table.Column{
+		{Title: "Domain", Width: nameWidth},
+		{Title: "Active", Width: activeWidth},
+	}
+}
+
+func (m *model) setDomainTableFocus(addFocused bool) {
+	if addFocused || len(m.domainList) == 0 {
+		m.domainAddFocused = true
+		m.domainTable.Blur()
+		return
+	}
+	m.domainAddFocused = false
+	m.domainTable.Focus()
+}
+
+func (m *model) setDomainTableRows(domains []Domain, message string) {
+	m.domainList = domains
+	m.domainTableMessage = message
+
+	cursor := m.domainTable.Cursor()
+	rows := make([]table.Row, 0, max(1, len(domains)))
+	if len(domains) == 0 {
+		label := strings.TrimSpace(message)
+		if label == "" {
+			label = "No domains yet"
+		}
+		rows = append(rows, table.Row{label, ""})
+	} else {
+		for _, d := range domains {
+			active := "yes"
+			if !d.Active {
+				active = "no"
+			}
+			rows = append(rows, table.Row{d.Name, active})
+		}
+	}
+
+	m.domainTable.SetWidth(max(20, m.width-10))
+	m.domainTable.SetHeight(max(6, m.height-20))
+	m.domainTable.SetRows(nil)
+	m.domainTable.SetColumns(m.domainTableColumns())
+	m.domainTable.SetRows(rows)
+	if len(rows) == 0 {
+		m.domainTable.SetCursor(0)
+		return
+	}
+	if cursor >= len(rows) {
+		cursor = len(rows) - 1
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	m.domainTable.SetCursor(cursor)
+}
+
+func (m *model) refreshDomainList() {
+	domains, err := m.loadDomains()
+	if err != nil {
+		m.setDomainTableRows(nil, "Failed to load domains: "+err.Error())
+		m.setDomainTableFocus(true)
+		m.status = "Failed to load domains"
+		return
+	}
+
+	m.setDomainTableRows(domains, "")
+	if len(domains) == 0 {
+		m.setDomainTableFocus(true)
+		return
+	}
+
+	selected := normalizeDomain(m.selectedDomain)
+	if selected != "" {
+		for i, d := range domains {
+			if d.Name == selected {
+				m.selectedDomainActive = d.Active
+				m.domainTable.SetCursor(i)
+				m.setDomainTableFocus(false)
+				return
+			}
+		}
+		m.selectedDomainActive = false
+	}
+
+	m.domainTable.SetCursor(0)
+	m.setDomainTableFocus(m.domainAddFocused)
+}
+
+func (m model) updateDomainsMenu(msg tea.KeyMsg) (model, tea.Cmd) {
+	if key.Matches(msg, m.keys.Refresh) {
+		m.refreshDomainList()
+		m.status = "Refreshed domains"
+		return m, nil
+	}
+
+	switch msg.String() {
+	case "up":
+		if m.domainAddFocused {
+			return m, nil
+		}
+		if m.domainTable.Cursor() == 0 {
+			m.setDomainTableFocus(true)
+			m.status = "Focused Add domain"
+			return m, nil
+		}
+	case "down":
+		if m.domainAddFocused {
+			if len(m.domainList) == 0 {
+				return m, nil
+			}
+			m.setDomainTableFocus(false)
+			m.status = "Focused domains"
+			return m, nil
+		}
+	}
+
+	if key.Matches(msg, m.keys.Tab) || key.Matches(msg, m.keys.Prev) {
+		if m.domainAddFocused {
+			if len(m.domainList) == 0 {
+				return m, nil
+			}
+			m.setDomainTableFocus(false)
+			m.status = "Focused domains"
+			return m, nil
+		}
+		m.setDomainTableFocus(true)
+		m.status = "Focused Add domain"
+		return m, nil
+	}
+
+	if key.Matches(msg, m.keys.Enter) {
+		if m.domainAddFocused {
+			return m.startAction(actionAddDomain, nil)
+		}
+		if len(m.domainList) == 0 {
+			return m, nil
+		}
+		idx := m.domainTable.Cursor()
+		if idx < 0 || idx >= len(m.domainList) {
+			return m, nil
+		}
+		m.selectedDomain = m.domainList[idx].Name
+		m.selectedDomainActive = m.domainList[idx].Active
+		m.selectedUser = ""
+		m.selectedUserActive = false
+		return m.openMenu(menuDomain)
+	}
+
+	if !m.domainAddFocused {
+		var cmd tea.Cmd
+		m.domainTable, cmd = m.domainTable.Update(msg)
+		return m, cmd
+	}
+
+	return m, nil
+}
+
+func (m model) userTableColumns() []table.Column {
+	total := max(48, m.width-16)
+	emailWidth := max(20, total*38/100)
+	mailboxWidth := max(16, total*30/100)
+	activeWidth := max(8, total*12/100)
+	maildirWidth := max(12, total-emailWidth-mailboxWidth-activeWidth)
+	return []table.Column{
+		{Title: "Email", Width: emailWidth},
+		{Title: "Mailbox", Width: mailboxWidth},
+		{Title: "Active", Width: activeWidth},
+		{Title: "Maildir", Width: maildirWidth},
+	}
+}
+
+func (m *model) setUserTableFocus(addFocused bool) {
+	if addFocused || len(m.userList) == 0 {
+		m.userAddFocused = true
+		m.userTable.Blur()
+		return
+	}
+	m.userAddFocused = false
+	m.userTable.Focus()
+}
+
+func (m *model) setUserTableRows(users []User, message string) {
+	m.userList = users
+	m.userTableMessage = message
+
+	cursor := m.userTable.Cursor()
+	rows := make([]table.Row, 0, max(1, len(users)))
+	if len(users) == 0 {
+		label := strings.TrimSpace(message)
+		if label == "" {
+			label = "No users yet"
+		}
+		rows = append(rows, table.Row{label, "", "", ""})
+	} else {
+		for _, u := range users {
+			active := "yes"
+			if !u.Active {
+				active = "no"
+			}
+			maildir := "missing"
+			if u.Exists {
+				maildir = "ready"
+			}
+			rows = append(rows, table.Row{u.Email, u.Mailbox, active, maildir})
+		}
+	}
+
+	m.userTable.SetWidth(max(20, m.width-10))
+	m.userTable.SetHeight(max(6, m.height-20))
+	m.userTable.SetRows(nil)
+	m.userTable.SetColumns(m.userTableColumns())
+	m.userTable.SetRows(rows)
+	if len(rows) == 0 {
+		m.userTable.SetCursor(0)
+		return
+	}
+	if cursor >= len(rows) {
+		cursor = len(rows) - 1
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	m.userTable.SetCursor(cursor)
+}
+
+func (m *model) refreshUserList() {
+	users, err := m.loadUsers(m.selectedDomain)
+	if err != nil {
+		m.setUserTableRows(nil, "Failed to load users: "+err.Error())
+		m.setUserTableFocus(true)
+		m.status = "Failed to load users"
+		return
+	}
+
+	m.setUserTableRows(users, "")
+	if len(users) == 0 {
+		m.setUserTableFocus(true)
+		return
+	}
+
+	selected := normalizeEmail(m.selectedUser)
+	if selected != "" {
+		for i, u := range users {
+			if u.Email == selected {
+				m.selectedUserActive = u.Active
+				m.userTable.SetCursor(i)
+				m.setUserTableFocus(false)
+				return
+			}
+		}
+		m.selectedUserActive = false
+	}
+
+	m.userTable.SetCursor(0)
+	m.setUserTableFocus(m.userAddFocused)
+}
+
+func (m model) updateUsersMenu(msg tea.KeyMsg) (model, tea.Cmd) {
+	if key.Matches(msg, m.keys.Refresh) {
+		m.refreshUserList()
+		m.status = fmt.Sprintf("Refreshed users in %s", m.selectedDomain)
+		return m, nil
+	}
+
+	switch msg.String() {
+	case "up":
+		if m.userAddFocused {
+			return m, nil
+		}
+		if m.userTable.Cursor() == 0 {
+			m.setUserTableFocus(true)
+			m.status = "Focused Add user"
+			return m, nil
+		}
+	case "down":
+		if m.userAddFocused {
+			if len(m.userList) == 0 {
+				return m, nil
+			}
+			m.setUserTableFocus(false)
+			m.status = "Focused users"
+			return m, nil
+		}
+	}
+
+	if key.Matches(msg, m.keys.Tab) || key.Matches(msg, m.keys.Prev) {
+		if m.userAddFocused {
+			if len(m.userList) == 0 {
+				return m, nil
+			}
+			m.setUserTableFocus(false)
+			m.status = "Focused users"
+			return m, nil
+		}
+		m.setUserTableFocus(true)
+		m.status = "Focused Add user"
+		return m, nil
+	}
+
+	if key.Matches(msg, m.keys.Enter) {
+		if m.userAddFocused {
+			return m.startAction(actionAddDomainUser, []string{m.selectedDomain})
+		}
+		if len(m.userList) == 0 {
+			return m, nil
+		}
+		idx := m.userTable.Cursor()
+		if idx < 0 || idx >= len(m.userList) {
+			return m, nil
+		}
+		m.selectedUser = m.userList[idx].Email
+		m.selectedUserActive = m.userList[idx].Active
+		return m.openMenu(menuUser)
+	}
+
+	if !m.userAddFocused {
+		var cmd tea.Cmd
+		m.userTable, cmd = m.userTable.Update(msg)
+		return m, cmd
+	}
+
+	return m, nil
+}
+
+func (m model) viewUsersMenu() string {
+	panelWidth := max(30, m.width-10)
+	addStyle := boxStyle.Copy().Width(panelWidth)
+	tableStyle := boxStyle.Copy().Width(panelWidth)
+	addTitle := titleStyle.Render("Add user")
+	addDesc := subtitleStyle.Render("Create a mailbox user in this domain")
+	if m.userAddFocused {
+		addStyle = addStyle.BorderForeground(lipgloss.Color("212"))
+		tableStyle = tableStyle.BorderForeground(lipgloss.Color("240"))
+		addTitle = okStyle.Render("Add user")
+	} else {
+		addStyle = addStyle.BorderForeground(lipgloss.Color("240"))
+		tableStyle = tableStyle.BorderForeground(lipgloss.Color("212"))
+	}
+
+	usersTitle := titleStyle.Render(m.buildMenuTitle(menuUsers))
+	usersDesc := subtitleStyle.Render("Use Up/Down to move between Add user and the user list")
+	if len(m.userList) == 0 && m.userTableMessage == "" {
+		usersDesc = subtitleStyle.Render("No users yet. Press Enter on Add user to create the first mailbox")
+	}
+
+	tableHeading := titleStyle.Render(fmt.Sprintf("Users (%d)", len(m.userList)))
+	return lipgloss.JoinVertical(
+		lipgloss.Left,
+		usersTitle,
+		usersDesc,
+		"",
+		addStyle.Render(addTitle+"\n"+addDesc),
+		"",
+		tableStyle.Render(tableHeading+"\n\n"+m.userTable.View()),
+	)
+}
+
+func (m model) viewDomainsMenu() string {
+	panelWidth := max(30, m.width-10)
+	addStyle := boxStyle.Copy().Width(panelWidth)
+	tableStyle := boxStyle.Copy().Width(panelWidth)
+	addTitle := titleStyle.Render("Add domain")
+	addDesc := subtitleStyle.Render("Create a new virtual domain")
+	if m.domainAddFocused {
+		addStyle = addStyle.BorderForeground(lipgloss.Color("212"))
+		tableStyle = tableStyle.BorderForeground(lipgloss.Color("240"))
+		addTitle = okStyle.Render("Add domain")
+	} else {
+		addStyle = addStyle.BorderForeground(lipgloss.Color("240"))
+		tableStyle = tableStyle.BorderForeground(lipgloss.Color("212"))
+	}
+
+	domainsTitle := titleStyle.Render(m.buildMenuTitle(menuDomains))
+	domainsDesc := subtitleStyle.Render("Use Up/Down to move between Add domain and the domain list")
+	if len(m.domainList) == 0 && m.domainTableMessage == "" {
+		domainsDesc = subtitleStyle.Render("No domains yet. Press Enter on Add domain to create the first domain")
+	}
+
+	tableHeading := titleStyle.Render(fmt.Sprintf("Domains (%d)", len(m.domainList)))
+	return lipgloss.JoinVertical(
+		lipgloss.Left,
+		domainsTitle,
+		domainsDesc,
+		"",
+		addStyle.Render(addTitle+"\n"+addDesc),
+		"",
+		tableStyle.Render(tableHeading+"\n\n"+m.domainTable.View()),
+	)
+}
+
 func (m model) itemsForMenu(id menuID) []list.Item {
 	switch id {
 	case menuDomains:
-		items := []list.Item{
-			menuItem{title: "Add domain", description: "Create a new virtual domain", action: actionAddDomain},
-		}
-		domains, err := m.loadDomains()
-		if err != nil {
-			return append(items, menuItem{title: "Failed to load domains", description: err.Error()})
-		}
-		if len(domains) == 0 {
-			return append(items, menuItem{title: "No domains yet", description: "Use 'Add domain' to create the first domain"})
-		}
-		for _, d := range domains {
-			state := "active"
-			if !d.Active {
-				state = "inactive"
-			}
-			items = append(items, menuItem{
-				title:        d.Name,
-				description:  fmt.Sprintf("Open domain (%s)", state),
-				nextMenu:     menuDomain,
-				domainName:   d.Name,
-				domainActive: d.Active,
-			})
-		}
-		return items
+		return nil
 	case menuDomain:
 		state := "Active"
 		if !m.selectedDomainActive {
@@ -1013,16 +1656,20 @@ func (m model) itemsForMenu(id menuID) []list.Item {
 			menuItem{title: "Delete domain", description: fmt.Sprintf("Remove this domain (%s)", state), action: actionDeleteSelectedDomain, actionValues: []string{m.selectedDomain}},
 		}
 	case menuUsers:
-		return []list.Item{
-			menuItem{title: "List users", description: "Show users only for this domain", action: actionListDomainUsers, actionValues: []string{m.selectedDomain}},
-			menuItem{title: "Add user", description: "Create a mailbox user in this domain", action: actionAddDomainUser, actionValues: []string{m.selectedDomain}},
-			menuItem{title: "Show user", description: "Show mailbox details in this domain", action: actionShowDomainUser, actionValues: []string{m.selectedDomain}},
-			menuItem{title: "Set password", description: "Update password for a user in this domain", action: actionSetDomainUserPassword, actionValues: []string{m.selectedDomain}},
-			menuItem{title: "Rename user", description: "Rename a user inside this domain", action: actionRenameDomainUser, actionValues: []string{m.selectedDomain}},
-			menuItem{title: "Disable user", description: "Deactivate a mailbox user in this domain", action: actionDisableDomainUser, actionValues: []string{m.selectedDomain}},
-			menuItem{title: "Enable user", description: "Activate a mailbox user in this domain", action: actionEnableDomainUser, actionValues: []string{m.selectedDomain}},
-			menuItem{title: "Delete user", description: "Delete a mailbox user from this domain", action: actionDeleteDomainUser, actionValues: []string{m.selectedDomain}},
+		return nil
+	case menuUser:
+		items := []list.Item{
+			menuItem{title: "Show user", description: "Show mailbox details", action: actionShowSelectedUser, actionValues: []string{m.selectedUser}},
+			menuItem{title: "Set password", description: "Update mailbox password", action: actionSetSelectedUserPassword, actionValues: []string{m.selectedUser}},
+			menuItem{title: "Rename user", description: "Rename this mailbox user", action: actionRenameSelectedUser, actionValues: []string{m.selectedDomain, m.selectedUser}},
 		}
+		if m.selectedUserActive {
+			items = append(items, menuItem{title: "Disable user", description: "Deactivate this mailbox user", action: actionDisableSelectedUser, actionValues: []string{m.selectedUser}})
+		} else {
+			items = append(items, menuItem{title: "Enable user", description: "Activate this mailbox user", action: actionEnableSelectedUser, actionValues: []string{m.selectedUser}})
+		}
+		items = append(items, menuItem{title: "Delete user", description: "Delete this mailbox user", action: actionDeleteSelectedUser, actionValues: []string{m.selectedUser}})
+		return items
 	case menuAliases:
 		return []list.Item{
 			menuItem{title: "List aliases", description: "Show aliases only for this domain", action: actionListDomainAliases, actionValues: []string{m.selectedDomain}},
@@ -1055,6 +1702,14 @@ func (m model) buildMenuModel(id menuID) list.Model {
 func (m *model) setMenu(id menuID) {
 	m.currentMenu = id
 	m.menu = m.buildMenuModel(id)
+	if id == menuDomains {
+		m.domainAddFocused = strings.TrimSpace(m.selectedDomain) == ""
+		m.refreshDomainList()
+	}
+	if id == menuUsers {
+		m.userAddFocused = strings.TrimSpace(m.selectedUser) == ""
+		m.refreshUserList()
+	}
 }
 
 func (m model) openMenu(id menuID) (model, tea.Cmd) {
@@ -1073,6 +1728,12 @@ func (m model) backMenu() (model, tea.Cmd) {
 	if prev == menuDomains {
 		m.selectedDomain = ""
 		m.selectedDomainActive = false
+		m.selectedUser = ""
+		m.selectedUserActive = false
+	}
+	if prev == menuDomain {
+		m.selectedUser = ""
+		m.selectedUserActive = false
 	}
 	m.setMenu(prev)
 	m.status = fmt.Sprintf("Back to %s", m.menuLabel(prev))
@@ -1097,6 +1758,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.menu.SetSize(max(20, msg.Width-6), max(10, msg.Height-8))
 		m.table.SetWidth(max(20, msg.Width-6))
 		m.table.SetHeight(max(8, msg.Height-10))
+		m.domainTable.SetWidth(max(20, msg.Width-10))
+		m.domainTable.SetHeight(max(6, msg.Height-20))
+		m.userTable.SetWidth(max(20, msg.Width-10))
+		m.userTable.SetHeight(max(6, msg.Height-20))
+		if m.currentMenu == menuDomains {
+			m.setDomainTableRows(m.domainList, m.domainTableMessage)
+			m.setDomainTableFocus(m.domainAddFocused)
+		}
+		if m.currentMenu == menuUsers {
+			m.setUserTableRows(m.userList, m.userTableMessage)
+			m.setUserTableFocus(m.userAddFocused)
+		}
 		return m, nil
 	case tea.KeyMsg:
 		if key.Matches(msg, m.keys.Quit) {
@@ -1110,11 +1783,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if key.Matches(msg, m.keys.Back) && m.currentMenu != menuRoot {
 				return m.backMenu()
 			}
+			if m.currentMenu == menuDomains {
+				return m.updateDomainsMenu(msg)
+			}
+			if m.currentMenu == menuUsers {
+				return m.updateUsersMenu(msg)
+			}
 			if key.Matches(msg, m.keys.Enter) {
 				if item, ok := m.menu.SelectedItem().(menuItem); ok {
 					if strings.TrimSpace(item.domainName) != "" {
 						m.selectedDomain = item.domainName
 						m.selectedDomainActive = item.domainActive
+						m.selectedUser = ""
+					}
+					if strings.TrimSpace(item.userEmail) != "" {
+						m.selectedUser = item.userEmail
 					}
 					if item.nextMenu != "" {
 						return m.openMenu(item.nextMenu)
@@ -1167,6 +1850,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = "Loaded results"
 			return m, nil
 		}
+		m.rememberSuccessfulActionSelection()
+		if m.lastAction == actionDisableSelectedUser {
+			m.selectedUserActive = false
+		}
+		if m.lastAction == actionEnableSelectedUser {
+			m.selectedUserActive = true
+		}
 		m.screen = screenLog
 		m.logTitle = msg.title
 		m.logOutput = msg.log
@@ -1181,6 +1871,30 @@ func (m model) leaveResultScreen() (model, tea.Cmd) {
 	if m.lastAction == actionDeleteSelectedDomain {
 		m.selectedDomain = ""
 		m.selectedDomainActive = false
+		m.selectedUser = ""
+		m.selectedUserActive = false
+		if len(m.menuStack) > 0 {
+			prev := m.menuStack[len(m.menuStack)-1]
+			m.menuStack = m.menuStack[:len(m.menuStack)-1]
+			m.setMenu(prev)
+			m.status = fmt.Sprintf("Back to %s", m.menuLabel(prev))
+			return m, nil
+		}
+	}
+	if m.lastAction == actionDeleteSelectedUser {
+		m.selectedUser = ""
+		m.selectedUserActive = false
+		if len(m.menuStack) > 0 {
+			prev := m.menuStack[len(m.menuStack)-1]
+			m.menuStack = m.menuStack[:len(m.menuStack)-1]
+			m.setMenu(prev)
+			m.status = fmt.Sprintf("Back to %s", m.menuLabel(prev))
+			return m, nil
+		}
+	}
+	if m.lastAction == actionRenameSelectedUser {
+		m.selectedUser = ""
+		m.selectedUserActive = false
 		if len(m.menuStack) > 0 {
 			prev := m.menuStack[len(m.menuStack)-1]
 			m.menuStack = m.menuStack[:len(m.menuStack)-1]
@@ -1199,7 +1913,13 @@ func (m model) View() string {
 	status := boxStyle.Width(max(30, m.width-4)).Render(fmt.Sprintf("%s  %s", spinnerOrDot(m.busy, m.spinner.View()), m.status))
 	content := ""
 	if m.screen == screenMenu {
-		content = m.menu.View()
+		if m.currentMenu == menuDomains {
+			content = m.viewDomainsMenu()
+		} else if m.currentMenu == menuUsers {
+			content = m.viewUsersMenu()
+		} else {
+			content = m.menu.View()
+		}
 	} else if m.screen == screenForm {
 		content = m.viewForm()
 	} else if m.screen == screenTable {
@@ -1422,31 +2142,18 @@ func specs() map[actionID]commandSpec {
 			},
 		},
 		actionDeleteSelectedDomain: {
-			Title:         "Delete domain",
-			Description:   "Delete the selected virtual domain",
+			Title:       "Delete domain",
+			Description: "Delete the selected virtual domain",
+			Fields: []formField{
+				{label: "Confirm domain", placeholder: "type domain name", required: true},
+			},
 			RefreshAction: actionDeleteSelectedDomain,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
+				if err := confirmDomain(v[0], v[1]); err != nil {
+					return viewLog, "", nil, err
+				}
 				err := app.DeleteDomain(ctx, v[0])
-				return viewLog, fmt.Sprintf("Deleted domain: %s", v[0]), nil, err
-			},
-		},
-		actionListDomainUsers: {
-			Title:         "List users",
-			Description:   "Show all users for the selected domain",
-			RefreshAction: actionListDomainUsers,
-			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				users, err := app.ListUsers(ctx, v[0])
-				if err != nil {
-					return viewTable, "", nil, err
-				}
-				rows := [][]string{{"ID", "Email", "Mailbox", "Active", "Maildir Exists"}}
-				for _, u := range users {
-					rows = append(rows, []string{
-						fmt.Sprintf("%d", u.ID), u.Email, u.Mailbox,
-						fmt.Sprintf("%t", u.Active), fmt.Sprintf("%t", u.Exists),
-					})
-				}
-				return viewTable, "", rows, nil
+				return viewLog, fmt.Sprintf("Deleted domain: %s", normalizeDomain(v[0])), nil, err
 			},
 		},
 		actionAddDomainUser: {
@@ -1470,17 +2177,12 @@ func specs() map[actionID]commandSpec {
 				return viewLog, log, nil, nil
 			},
 		},
-		actionShowDomainUser: {
+		actionShowSelectedUser: {
 			Title:         "Show user",
-			Description:   "Show mailbox details for the selected domain",
-			Fields:        []formField{{label: "Local part or email", placeholder: "user", required: true}},
-			RefreshAction: actionShowDomainUser,
+			Description:   "Show mailbox details for the selected user",
+			RefreshAction: actionShowSelectedUser,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				email, err := scopedEmail(v[1], v[0])
-				if err != nil {
-					return viewTable, "", nil, err
-				}
-				u, err := app.ShowUser(ctx, email)
+				u, err := app.ShowUser(ctx, v[0])
 				if err != nil {
 					return viewTable, "", nil, err
 				}
@@ -1496,85 +2198,66 @@ func specs() map[actionID]commandSpec {
 				return viewTable, "", rows, nil
 			},
 		},
-		actionSetDomainUserPassword: {
+		actionSetSelectedUserPassword: {
 			Title:       "Set password",
-			Description: "Update password for a user in the selected domain",
+			Description: "Update password for the selected user",
 			Fields: []formField{
-				{label: "Local part or email", placeholder: "user", required: true},
 				{label: "New password", placeholder: "Enter password", required: true, secret: true},
 			},
-			RefreshAction: actionSetDomainUserPassword,
+			RefreshAction: actionShowSelectedUser,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				email, err := scopedEmail(v[1], v[0])
-				if err != nil {
-					return viewLog, "", nil, err
-				}
-				err = app.SetPassword(ctx, email, v[2])
-				return viewLog, fmt.Sprintf("Password updated: %s", email), nil, err
+				err := app.SetPassword(ctx, v[0], v[1])
+				return viewLog, fmt.Sprintf("Password updated: %s", v[0]), nil, err
 			},
 		},
-		actionDisableDomainUser: {
+		actionDisableSelectedUser: {
 			Title:         "Disable user",
-			Description:   "Deactivate a mailbox user in the selected domain",
-			Fields:        []formField{{label: "Local part or email", placeholder: "user", required: true}},
-			RefreshAction: actionDisableDomainUser,
+			Description:   "Deactivate the selected mailbox user",
+			RefreshAction: actionShowSelectedUser,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				email, err := scopedEmail(v[1], v[0])
-				if err != nil {
-					return viewLog, "", nil, err
-				}
-				err = app.SetUserActive(ctx, email, false)
-				return viewLog, fmt.Sprintf("Disabled user: %s", email), nil, err
+				err := app.SetUserActive(ctx, v[0], false)
+				return viewLog, fmt.Sprintf("Disabled user: %s", v[0]), nil, err
 			},
 		},
-		actionEnableDomainUser: {
+		actionEnableSelectedUser: {
 			Title:         "Enable user",
-			Description:   "Activate a mailbox user in the selected domain",
-			Fields:        []formField{{label: "Local part or email", placeholder: "user", required: true}},
-			RefreshAction: actionEnableDomainUser,
+			Description:   "Activate the selected mailbox user",
+			RefreshAction: actionShowSelectedUser,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				email, err := scopedEmail(v[1], v[0])
-				if err != nil {
-					return viewLog, "", nil, err
-				}
-				err = app.SetUserActive(ctx, email, true)
-				return viewLog, fmt.Sprintf("Enabled user: %s", email), nil, err
+				err := app.SetUserActive(ctx, v[0], true)
+				return viewLog, fmt.Sprintf("Enabled user: %s", v[0]), nil, err
 			},
 		},
-		actionDeleteDomainUser: {
-			Title:         "Delete user",
-			Description:   "Delete a mailbox user from the selected domain",
-			Fields:        []formField{{label: "Local part or email", placeholder: "user", required: true}},
-			RefreshAction: actionDeleteDomainUser,
-			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				email, err := scopedEmail(v[1], v[0])
-				if err != nil {
-					return viewLog, "", nil, err
-				}
-				err = app.DeleteUser(ctx, email)
-				return viewLog, fmt.Sprintf("Deleted user: %s\nMaildir on disk was not removed automatically.", email), nil, err
-			},
-		},
-		actionRenameDomainUser: {
-			Title:       "Rename user",
-			Description: "Rename a user inside the selected domain",
+		actionDeleteSelectedUser: {
+			Title:       "Delete user",
+			Description: "Delete the selected mailbox user",
 			Fields: []formField{
-				{label: "Old local part or email", placeholder: "olduser", required: true},
+				{label: "Confirm email", placeholder: "user@example.com", required: true},
+			},
+			RefreshAction: actionDeleteSelectedUser,
+			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
+				if err := confirmEmail(v[0], v[1]); err != nil {
+					return viewLog, "", nil, err
+				}
+				err := app.DeleteUser(ctx, v[0])
+				return viewLog, fmt.Sprintf("Deleted user: %s\nMaildir on disk was not removed automatically.", v[0]), nil, err
+			},
+		},
+		actionRenameSelectedUser: {
+			Title:       "Rename user",
+			Description: "Rename the selected mailbox user",
+			Fields: []formField{
 				{label: "New local part or email", placeholder: "newuser", required: true},
 				{label: "New mailbox path (optional)", placeholder: "example.com/newuser"},
 			},
-			RefreshAction: actionRenameDomainUser,
+			RefreshAction: actionShowSelectedUser,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				oldEmail, err := scopedEmail(v[1], v[0])
-				if err != nil {
-					return viewLog, "", nil, err
-				}
 				newEmail, err := scopedEmail(v[2], v[0])
 				if err != nil {
 					return viewLog, "", nil, err
 				}
-				err = app.RenameUser(ctx, oldEmail, newEmail, v[3])
-				return viewLog, fmt.Sprintf("Renamed user: %s -> %s", oldEmail, newEmail), nil, err
+				err = app.RenameUser(ctx, v[1], newEmail, v[3])
+				return viewLog, fmt.Sprintf("Renamed user: %s -> %s", v[1], newEmail), nil, err
 			},
 		},
 		actionListDomainAliases: {
@@ -1643,8 +2326,9 @@ func specs() map[actionID]commandSpec {
 			Fields:        []formField{{label: "Domain", placeholder: "example.com", required: true}},
 			RefreshAction: actionListDomains,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				err := app.AddDomain(ctx, v[0])
-				return viewLog, fmt.Sprintf("Added domain: %s", v[0]), nil, err
+				domain := normalizeDomain(v[0])
+				err := app.AddDomain(ctx, domain)
+				return viewLog, fmt.Sprintf("Added domain: %s", domain), nil, err
 			},
 		},
 		actionListDomains: {
@@ -1773,13 +2457,20 @@ func specs() map[actionID]commandSpec {
 			},
 		},
 		actionDeleteUser: {
-			Title:         "Delete user",
-			Description:   "Delete mailbox user from DB",
-			Fields:        []formField{{label: "Email", placeholder: "user@example.com", required: true}},
+			Title:       "Delete user",
+			Description: "Delete mailbox user from DB",
+			Fields: []formField{
+				{label: "Email", placeholder: "user@example.com", required: true},
+				{label: "Confirm email", placeholder: "user@example.com", required: true},
+			},
 			RefreshAction: actionListUsers,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				err := app.DeleteUser(ctx, v[0])
-				return viewLog, fmt.Sprintf("Deleted user: %s\nMaildir on disk was not removed automatically.", v[0]), nil, err
+				email := normalizeEmail(v[0])
+				if err := confirmEmail(email, v[1]); err != nil {
+					return viewLog, "", nil, err
+				}
+				err := app.DeleteUser(ctx, email)
+				return viewLog, fmt.Sprintf("Deleted user: %s\nMaildir on disk was not removed automatically.", email), nil, err
 			},
 		},
 		actionAddCatchall: {
@@ -1796,13 +2487,20 @@ func specs() map[actionID]commandSpec {
 			},
 		},
 		actionDeleteDomain: {
-			Title:         "Delete domain",
-			Description:   "Delete virtual domain",
-			Fields:        []formField{{label: "Domain", placeholder: "example.com", required: true}},
+			Title:       "Delete domain",
+			Description: "Delete virtual domain",
+			Fields: []formField{
+				{label: "Domain", placeholder: "example.com", required: true},
+				{label: "Confirm domain", placeholder: "example.com", required: true},
+			},
 			RefreshAction: actionListDomains,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				err := app.DeleteDomain(ctx, v[0])
-				return viewLog, fmt.Sprintf("Deleted domain: %s", v[0]), nil, err
+				domain := normalizeDomain(v[0])
+				if err := confirmDomain(domain, v[1]); err != nil {
+					return viewLog, "", nil, err
+				}
+				err := app.DeleteDomain(ctx, domain)
+				return viewLog, fmt.Sprintf("Deleted domain: %s", domain), nil, err
 			},
 		},
 		actionRenameUser: {
