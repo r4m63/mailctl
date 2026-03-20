@@ -13,3 +13,65 @@ _dmarc.halalcertification.ru.  IN TXT "v=DMARC1; p=none; adkim=s; aspf=s"
 
 
 DKIM ключи сгенерировать
+
+- TLS и submission
+IMAPS 993
+Postfix отдельный submission-порт 587
+
+
+
+3.	Проверить DNS для DKIM/SPF/DMARC.
+4.	Проверить TLS на 993, 587 и 25 снаружи.
+5.	Проверить PTR/rDNS и SMTP banner/HELO.
+6.	Только потом уже улучшать архитектуру: LMTP, MTA-STS, TLS-RPT, антиспам, fail2ban, мониторинг.
+
+
+
+
+Ещё отдельно стоит проверить:
+	1.	halalcertification.ru таким же тестом
+	2.	входящую почту
+	3.	IMAPS/Submission сертификаты снаружи
+	4.	Dovecot login и mailbox delivery
+	5.	rDNS/PTR
+	6.	политику DMARC — сейчас у вас p=NONE, это режим мониторинга, а не жёсткая защита
+
+
+полный production-аудит по TLS, DNS и mail flow.
+
+
+
+
+
+Что ещё стоит проверить, чтобы закрыть полный аудит
+
+Следующие полезные блоки:
+
+1. Входящая почта
+
+Проверить:
+	•	приём писем снаружи
+	•	доставка в Maildir
+	•	чтение через IMAPS 993
+
+2. Сертификаты снаружи
+
+Проверить:
+	•	993
+	•	587
+	•	25 с STARTTLS
+
+3. PTR / rDNS
+
+Это важно для репутации и доставляемости.
+
+4. Dovecot login/storage
+
+Проверить:
+	•	логин обоих доменов
+	•	чтение писем
+	•	создание новых писем в /var/vmail
+
+5. DNS до конца
+
+По halalcertification.ru вывод dig на DKIM у вас обрезан, но по факту Gmail уже доказал, что запись валидна.

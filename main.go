@@ -611,6 +611,10 @@ func generateDKIMKeyPair(bits int) ([]byte, string, error) {
 	return privatePEM, base64.StdEncoding.EncodeToString(publicDER), nil
 }
 
+func writeDKIMDNSExport(path string, dns DomainDNS) error {
+	return writeTextFile(path, []byte(dns.DKIMRecord+"\n"), 0644)
+}
+
 func parsePrivateKeyPEM(data []byte) (*rsa.PrivateKey, error) {
 	block, _ := pem.Decode(data)
 	if block == nil {
@@ -752,7 +756,7 @@ func (a *App) ensureDomainDKIM(ctx context.Context, domain string) (DomainDNS, e
 	if err := writeTextFile(privatePath, privatePEM, 0600); err != nil {
 		return DomainDNS{}, err
 	}
-	if err := writeTextFile(txtPath, []byte(dns.DKIMRecord+"\n"), 0644); err != nil {
+	if err := writeDKIMDNSExport(txtPath, dns); err != nil {
 		return DomainDNS{}, err
 	}
 	if err := a.chownDKIMPaths(keyDir, privatePath, txtPath); err != nil {
@@ -828,7 +832,14 @@ func (a *App) DomainDNS(ctx context.Context, domain string) (DomainDNS, error) {
 	if err != nil {
 		return DomainDNS{}, err
 	}
-	return a.buildDomainDNS(domain, publicKey)
+	dns, err := a.buildDomainDNS(domain, publicKey)
+	if err != nil {
+		return DomainDNS{}, err
+	}
+	if err := writeDKIMDNSExport(dns.PublicDNSPath, dns); err != nil {
+		return DomainDNS{}, err
+	}
+	return dns, nil
 }
 
 func provisionDomain(ctx context.Context, app *App, domain string) (string, error) {
@@ -1188,6 +1199,10 @@ func (a *App) MkdirMaildir(ctx context.Context, email string) (string, error) {
 		return "", err
 	}
 	path := u.Maildir
+	mailboxRoot := filepath.Dir(path)
+	if err := os.MkdirAll(mailboxRoot, 0750); err != nil {
+		return "", err
+	}
 	for _, p := range []string{
 		filepath.Join(path, "cur"),
 		filepath.Join(path, "new"),
@@ -1209,10 +1224,41 @@ func (a *App) MkdirMaildir(ctx context.Context, email string) (string, error) {
 			return "", err
 		}
 	}
+	if err := chownPathChain(a.cfg.VmailRoot, mailboxRoot, a.cfg.VmailUID, a.cfg.VmailGID); err != nil {
+		return "", err
+	}
 	if err := walkChown(path, a.cfg.VmailUID, a.cfg.VmailGID); err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+func chownPathChain(root, target string, uid, gid int) error {
+	root = filepath.Clean(root)
+	target = filepath.Clean(target)
+
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return err
+	}
+	if rel == "." {
+		return nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("path %s escapes root %s", target, root)
+	}
+
+	current := root
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		if err := os.Chown(current, uid, gid); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func walkChown(root string, uid, gid int) error {
@@ -2278,6 +2324,27 @@ func cloneStrings(values []string) []string {
 	return out
 }
 
+func hardWrapText(text string, width int) string {
+	if width <= 0 || text == "" {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		runes := []rune(line)
+		if len(runes) == 0 {
+			out = append(out, "")
+			continue
+		}
+		for len(runes) > width {
+			out = append(out, string(runes[:width]))
+			runes = runes[width:]
+		}
+		out = append(out, string(runes))
+	}
+	return strings.Join(out, "\n")
+}
+
 func (m model) Init() tea.Cmd { return nil }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -2441,6 +2508,8 @@ func (m model) View() string {
 	header := titleStyle.Render("Mail Admin TUI") + "\n" + subtitleStyle.Render("Postfix / Dovecot / PostgreSQL virtual mail manager")
 	status := boxStyle.Width(max(30, m.width-4)).Render(fmt.Sprintf("%s  %s", spinnerOrDot(m.busy, m.spinner.View()), m.status))
 	content := ""
+	boxWidth := max(30, m.width-4)
+	contentWidth := max(10, boxWidth-boxStyle.GetHorizontalFrameSize())
 	if m.screen == screenMenu {
 		if m.currentMenu == menuDomains {
 			content = m.viewDomainsMenu()
@@ -2452,9 +2521,9 @@ func (m model) View() string {
 	} else if m.screen == screenForm {
 		content = m.viewForm()
 	} else if m.screen == screenTable {
-		content = boxStyle.Render(titleStyle.Render("Results") + "\n\n" + m.table.View())
+		content = boxStyle.Copy().Width(boxWidth).Render(titleStyle.Render("Results") + "\n\n" + m.table.View())
 	} else {
-		content = boxStyle.Render(titleStyle.Render(m.logTitle) + "\n\n" + m.logOutput)
+		content = boxStyle.Copy().Width(boxWidth).Render(titleStyle.Render(m.logTitle) + "\n\n" + hardWrapText(m.logOutput, contentWidth))
 	}
 	helpView := m.help.ShortHelpView([]key.Binding{m.keys.Enter, m.keys.Back, m.keys.Refresh, m.keys.Tab, m.keys.Prev, m.keys.Run, m.keys.Password, m.keys.Quit})
 	return appPadding.Render(lipgloss.JoinVertical(lipgloss.Left, header, "", status, "", content, "", mutedStyle.Render(helpView)))
