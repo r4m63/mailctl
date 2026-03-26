@@ -1739,17 +1739,125 @@ var (
 	inputLabel    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("111"))
 )
 
+const tableCellHorizontalFrame = 2
+
+func themedTableStyles(selected bool) table.Styles {
+	styles := table.DefaultStyles()
+	styles.Header = styles.Header.Foreground(lipgloss.Color("212")).Bold(true)
+	if selected {
+		styles.Selected = styles.Selected.Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Bold(true)
+	} else {
+		styles.Selected = lipgloss.NewStyle()
+	}
+	return styles
+}
+
 func newTableModel() table.Model {
 	tbl := table.New(
 		table.WithColumns([]table.Column{{Title: "Output", Width: 80}}),
 		table.WithRows(nil),
 		table.WithFocused(true),
 	)
-	styles := table.DefaultStyles()
-	styles.Header = styles.Header.Foreground(lipgloss.Color("212")).Bold(true)
-	styles.Selected = styles.Selected.Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Bold(true)
-	tbl.SetStyles(styles)
+	tbl.SetStyles(themedTableStyles(true))
 	return tbl
+}
+
+func setTableActiveSelection(tbl *table.Model, active bool) {
+	tbl.SetStyles(themedTableStyles(active))
+}
+
+func menuPanelWidth(totalWidth int) int {
+	return max(30, totalWidth-10)
+}
+
+func panelContentWidth(totalWidth int) int {
+	return max(20, menuPanelWidth(totalWidth)-boxStyle.GetHorizontalFrameSize())
+}
+
+func tableColumnBudget(totalWidth, columns int) int {
+	return max(columns, panelContentWidth(totalWidth)-columns*tableCellHorizontalFrame)
+}
+
+func resultBoxWidth(totalWidth int) int {
+	return max(30, totalWidth-4)
+}
+
+func resultContentWidth(totalWidth int) int {
+	return max(20, resultBoxWidth(totalWidth)-boxStyle.GetHorizontalFrameSize())
+}
+
+func resultTableColumnBudget(totalWidth, columns int) int {
+	return max(columns, resultContentWidth(totalWidth)-columns*tableCellHorizontalFrame)
+}
+
+func equalWeights(count int) []int {
+	weights := make([]int, count)
+	for i := range weights {
+		weights[i] = 1
+	}
+	return weights
+}
+
+func distributeColumnWidths(total int, mins []int, weights []int) []int {
+	widths := make([]int, len(mins))
+	if len(mins) == 0 || total <= 0 {
+		return widths
+	}
+
+	if total <= len(mins) {
+		for i := 0; i < total; i++ {
+			widths[i] = 1
+		}
+		return widths
+	}
+
+	minTotal := 0
+	weightTotal := 0
+	for i := range mins {
+		minTotal += mins[i]
+		weightTotal += weights[i]
+	}
+
+	if total < minTotal {
+		remaining := total
+		for i := range widths {
+			if i == len(widths)-1 {
+				widths[i] = remaining
+				break
+			}
+			width := total * weights[i] / weightTotal
+			if width < 1 {
+				width = 1
+			}
+			maxWidth := remaining - (len(widths) - i - 1)
+			if width > maxWidth {
+				width = maxWidth
+			}
+			widths[i] = width
+			remaining -= width
+		}
+		return widths
+	}
+
+	copy(widths, mins)
+	remaining := total - minTotal
+	for i := range widths {
+		if remaining == 0 {
+			break
+		}
+		extra := remaining
+		if i < len(widths)-1 {
+			extra = (total - minTotal) * weights[i] / weightTotal
+			maxExtra := remaining
+			if extra > maxExtra {
+				extra = maxExtra
+			}
+		}
+		widths[i] += extra
+		remaining -= extra
+	}
+
+	return widths
 }
 
 func initialModel(app *App) model {
@@ -1832,12 +1940,10 @@ func (m model) loadUsers(domain string) ([]User, error) {
 }
 
 func (m model) domainTableColumns() []table.Column {
-	total := max(40, m.width-16)
-	nameWidth := max(26, total*75/100)
-	activeWidth := max(10, total-nameWidth)
+	widths := distributeColumnWidths(tableColumnBudget(m.width, 2), []int{26, 10}, []int{75, 25})
 	return []table.Column{
-		{Title: "Domain", Width: nameWidth},
-		{Title: "Active", Width: activeWidth},
+		{Title: "Domain", Width: widths[0]},
+		{Title: "Active", Width: widths[1]},
 	}
 }
 
@@ -1845,10 +1951,12 @@ func (m *model) setDomainTableFocus(addFocused bool) {
 	if addFocused || len(m.domainList) == 0 {
 		m.domainAddFocused = true
 		m.domainTable.Blur()
+		setTableActiveSelection(&m.domainTable, false)
 		return
 	}
 	m.domainAddFocused = false
 	m.domainTable.Focus()
+	setTableActiveSelection(&m.domainTable, true)
 }
 
 func (m *model) setDomainTableRows(domains []Domain, message string) {
@@ -1873,7 +1981,7 @@ func (m *model) setDomainTableRows(domains []Domain, message string) {
 		}
 	}
 
-	m.domainTable.SetWidth(max(20, m.width-10))
+	m.domainTable.SetWidth(panelContentWidth(m.width))
 	m.domainTable.SetHeight(max(6, m.height-20))
 	m.domainTable.SetRows(nil)
 	m.domainTable.SetColumns(m.domainTableColumns())
@@ -1993,16 +2101,12 @@ func (m model) updateDomainsMenu(msg tea.KeyMsg) (model, tea.Cmd) {
 }
 
 func (m model) userTableColumns() []table.Column {
-	total := max(48, m.width-16)
-	emailWidth := max(20, total*38/100)
-	mailboxWidth := max(16, total*30/100)
-	activeWidth := max(8, total*12/100)
-	maildirWidth := max(12, total-emailWidth-mailboxWidth-activeWidth)
+	widths := distributeColumnWidths(tableColumnBudget(m.width, 4), []int{20, 16, 8, 12}, []int{38, 30, 12, 20})
 	return []table.Column{
-		{Title: "Email", Width: emailWidth},
-		{Title: "Mailbox", Width: mailboxWidth},
-		{Title: "Active", Width: activeWidth},
-		{Title: "Maildir", Width: maildirWidth},
+		{Title: "Email", Width: widths[0]},
+		{Title: "Mailbox", Width: widths[1]},
+		{Title: "Active", Width: widths[2]},
+		{Title: "Maildir", Width: widths[3]},
 	}
 }
 
@@ -2010,10 +2114,12 @@ func (m *model) setUserTableFocus(addFocused bool) {
 	if addFocused || len(m.userList) == 0 {
 		m.userAddFocused = true
 		m.userTable.Blur()
+		setTableActiveSelection(&m.userTable, false)
 		return
 	}
 	m.userAddFocused = false
 	m.userTable.Focus()
+	setTableActiveSelection(&m.userTable, true)
 }
 
 func (m *model) setUserTableRows(users []User, message string) {
@@ -2042,7 +2148,7 @@ func (m *model) setUserTableRows(users []User, message string) {
 		}
 	}
 
-	m.userTable.SetWidth(max(20, m.width-10))
+	m.userTable.SetWidth(panelContentWidth(m.width))
 	m.userTable.SetHeight(max(6, m.height-20))
 	m.userTable.SetRows(nil)
 	m.userTable.SetColumns(m.userTableColumns())
@@ -2160,7 +2266,7 @@ func (m model) updateUsersMenu(msg tea.KeyMsg) (model, tea.Cmd) {
 }
 
 func (m model) viewUsersMenu() string {
-	panelWidth := max(30, m.width-10)
+	panelWidth := menuPanelWidth(m.width)
 	addStyle := boxStyle.Copy().Width(panelWidth)
 	tableStyle := boxStyle.Copy().Width(panelWidth)
 	addTitle := titleStyle.Render("Add user")
@@ -2193,7 +2299,7 @@ func (m model) viewUsersMenu() string {
 }
 
 func (m model) viewDomainsMenu() string {
-	panelWidth := max(30, m.width-10)
+	panelWidth := menuPanelWidth(m.width)
 	addStyle := boxStyle.Copy().Width(panelWidth)
 	tableStyle := boxStyle.Copy().Width(panelWidth)
 	addTitle := titleStyle.Render("Add domain")
@@ -2362,11 +2468,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.menu.SetSize(max(20, msg.Width-6), max(10, msg.Height-8))
-		m.table.SetWidth(max(20, msg.Width-6))
+		m.table.SetWidth(resultContentWidth(msg.Width))
 		m.table.SetHeight(max(8, msg.Height-10))
-		m.domainTable.SetWidth(max(20, msg.Width-10))
+		m.domainTable.SetWidth(panelContentWidth(msg.Width))
 		m.domainTable.SetHeight(max(6, msg.Height-20))
-		m.userTable.SetWidth(max(20, msg.Width-10))
+		m.userTable.SetWidth(panelContentWidth(msg.Width))
 		m.userTable.SetHeight(max(6, msg.Height-20))
 		if m.currentMenu == menuDomains {
 			m.setDomainTableRows(m.domainList, m.domainTableMessage)
@@ -2516,9 +2622,9 @@ func (m model) leaveResultScreen() (model, tea.Cmd) {
 
 func (m model) View() string {
 	header := titleStyle.Render("Mail Admin TUI") + "\n" + subtitleStyle.Render("Postfix / Dovecot / PostgreSQL virtual mail manager")
-	status := boxStyle.Width(max(30, m.width-4)).Render(fmt.Sprintf("%s  %s", spinnerOrDot(m.busy, m.spinner.View()), m.status))
+	status := boxStyle.Width(resultBoxWidth(m.width)).Render(fmt.Sprintf("%s  %s", spinnerOrDot(m.busy, m.spinner.View()), m.status))
 	content := ""
-	boxWidth := max(30, m.width-4)
+	boxWidth := resultBoxWidth(m.width)
 	contentWidth := max(10, boxWidth-boxStyle.GetHorizontalFrameSize())
 	if m.screen == screenMenu {
 		if m.currentMenu == menuDomains {
@@ -2668,16 +2774,19 @@ func (m model) submitForm(spec commandSpec) (model, tea.Cmd) {
 func (m *model) setTable(rows [][]string) {
 	if len(rows) == 0 {
 		m.table.SetRows(nil)
-		m.table.SetColumns([]table.Column{{Title: "Output", Width: max(20, m.width-10)}})
+		m.table.SetColumns([]table.Column{{Title: "Output", Width: resultTableColumnBudget(m.width, 1)}})
 		m.table.SetRows([]table.Row{{"No data"}})
 		return
 	}
 	headers := rows[0]
 	data := rows[1:]
 	cols := make([]table.Column, 0, len(headers))
-	width := max(12, (m.width-10)/max(1, len(headers)))
-	for _, h := range headers {
-		cols = append(cols, table.Column{Title: h, Width: width})
+	widths := distributeColumnWidths(resultTableColumnBudget(m.width, len(headers)), make([]int, len(headers)), equalWeights(len(headers)))
+	for i, h := range headers {
+		if widths[i] == 0 {
+			widths[i] = 1
+		}
+		cols = append(cols, table.Column{Title: h, Width: widths[i]})
 	}
 	tr := make([]table.Row, 0, len(data))
 	for _, r := range data {
