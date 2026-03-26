@@ -886,7 +886,7 @@ func (a *App) AddUser(ctx context.Context, email, mailboxPath, plainPassword str
 	if strings.TrimSpace(plainPassword) == "" {
 		return errors.New("password is required")
 	}
-	local, domain := splitEmail(email)
+	_, domain := splitEmail(email)
 	d, err := a.requireActiveDomain(ctx, domain)
 	if err != nil {
 		return err
@@ -899,7 +899,7 @@ func (a *App) AddUser(ctx context.Context, email, mailboxPath, plainPassword str
 		return fmt.Errorf("user already exists: %s", email)
 	}
 	if mailboxPath == "" {
-		mailboxPath = filepath.ToSlash(filepath.Join(domain, local))
+		mailboxPath = defaultMailboxPath(email)
 	} else {
 		mailboxPath = filepath.ToSlash(strings.TrimSpace(mailboxPath))
 	}
@@ -949,11 +949,7 @@ func (a *App) RenameUser(ctx context.Context, oldEmail, newEmail, newMailbox str
 		return err
 	}
 	if newMailbox == "" {
-		var oldMailbox string
-		if err := a.db.QueryRowContext(ctx, `SELECT mailbox FROM virtual_users WHERE email = $1`, oldEmail).Scan(&oldMailbox); err != nil {
-			return err
-		}
-		newMailbox = oldMailbox
+		newMailbox = defaultMailboxPath(newEmail)
 	} else {
 		newMailbox = filepath.ToSlash(strings.TrimSpace(newMailbox))
 	}
@@ -1200,7 +1196,7 @@ func (a *App) MkdirMaildir(ctx context.Context, email string) (string, error) {
 	}
 	path := u.Maildir
 	mailboxRoot := filepath.Dir(path)
-	if err := os.MkdirAll(mailboxRoot, 0750); err != nil {
+	if err := os.MkdirAll(mailboxRoot, 0700); err != nil {
 		return "", err
 	}
 	for _, p := range []string{
@@ -1220,20 +1216,20 @@ func (a *App) MkdirMaildir(ctx context.Context, email string) (string, error) {
 		filepath.Join(path, ".Junk", "new"),
 		filepath.Join(path, ".Junk", "tmp"),
 	} {
-		if err := os.MkdirAll(p, 0750); err != nil {
+		if err := os.MkdirAll(p, 0700); err != nil {
 			return "", err
 		}
 	}
-	if err := chownPathChain(a.cfg.VmailRoot, mailboxRoot, a.cfg.VmailUID, a.cfg.VmailGID); err != nil {
+	if err := chownPathChain(a.cfg.VmailRoot, mailboxRoot, a.cfg.VmailUID, a.cfg.VmailGID, 0700); err != nil {
 		return "", err
 	}
-	if err := walkChown(path, a.cfg.VmailUID, a.cfg.VmailGID); err != nil {
+	if err := walkMaildirTree(path, a.cfg.VmailUID, a.cfg.VmailGID); err != nil {
 		return "", err
 	}
 	return path, nil
 }
 
-func chownPathChain(root, target string, uid, gid int) error {
+func chownPathChain(root, target string, uid, gid int, perm os.FileMode) error {
 	root = filepath.Clean(root)
 	target = filepath.Clean(target)
 
@@ -1257,16 +1253,26 @@ func chownPathChain(root, target string, uid, gid int) error {
 		if err := os.Chown(current, uid, gid); err != nil {
 			return err
 		}
+		if err := os.Chmod(current, perm); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func walkChown(root string, uid, gid int) error {
+func walkMaildirTree(root string, uid, gid int) error {
 	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		return os.Chown(path, uid, gid)
+		if err := os.Chown(path, uid, gid); err != nil {
+			return err
+		}
+		perm := os.FileMode(0600)
+		if info.IsDir() {
+			perm = 0700
+		}
+		return os.Chmod(path, perm)
 	})
 }
 
@@ -1426,6 +1432,11 @@ func splitEmail(email string) (local, domain string) {
 	return parts[0], parts[1]
 }
 
+func defaultMailboxPath(email string) string {
+	local, domain := splitEmail(email)
+	return filepath.ToSlash(filepath.Join(domain, local))
+}
+
 func aliasDomain(source string) string {
 	if strings.HasPrefix(source, "@") {
 		return strings.TrimPrefix(source, "@")
@@ -1487,8 +1498,7 @@ func resolvedMailbox(email, mailboxPath string) string {
 	if mailbox != "" {
 		return mailbox
 	}
-	local, domain := splitEmail(email)
-	return filepath.ToSlash(filepath.Join(domain, local))
+	return defaultMailboxPath(email)
 }
 
 func confirmDomain(expected, actual string) error {
@@ -2786,7 +2796,6 @@ func specs() map[actionID]commandSpec {
 			Description: "Create a mailbox user in the selected domain",
 			Fields: []formField{
 				{label: "Local part or email", placeholder: "user", required: true},
-				{label: "Mailbox path (optional)", placeholder: "example.com/user"},
 				{label: "Password", placeholder: "Enter password", required: true, secret: true},
 			},
 			RefreshAction: actionListDomainUsers,
@@ -2795,7 +2804,7 @@ func specs() map[actionID]commandSpec {
 				if err != nil {
 					return viewLog, "", nil, err
 				}
-				log, err := addUserAndCreateMaildir(ctx, app, email, v[2], v[3])
+				log, err := addUserAndCreateMaildir(ctx, app, email, "", v[2])
 				if err != nil {
 					return viewLog, "", nil, err
 				}
@@ -2873,7 +2882,6 @@ func specs() map[actionID]commandSpec {
 			Description: "Rename the selected mailbox user",
 			Fields: []formField{
 				{label: "New local part or email", placeholder: "newuser", required: true},
-				{label: "New mailbox path (optional)", placeholder: "example.com/newuser"},
 			},
 			RefreshAction: actionShowSelectedUser,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
@@ -2881,7 +2889,7 @@ func specs() map[actionID]commandSpec {
 				if err != nil {
 					return viewLog, "", nil, err
 				}
-				err = app.RenameUser(ctx, v[1], newEmail, v[3])
+				err = app.RenameUser(ctx, v[1], newEmail, "")
 				return viewLog, fmt.Sprintf("Renamed user: %s -> %s", v[1], newEmail), nil, err
 			},
 		},
@@ -2980,12 +2988,11 @@ func specs() map[actionID]commandSpec {
 			Description: "Create a mailbox user",
 			Fields: []formField{
 				{label: "Email", placeholder: "user@example.com", required: true},
-				{label: "Mailbox path (optional)", placeholder: "example.com/user"},
 				{label: "Password", placeholder: "Enter password", required: true, secret: true},
 			},
 			RefreshAction: actionListUsers,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				log, err := addUserAndCreateMaildir(ctx, app, v[0], v[1], v[2])
+				log, err := addUserAndCreateMaildir(ctx, app, v[0], "", v[1])
 				if err != nil {
 					return viewLog, "", nil, err
 				}
@@ -3133,15 +3140,14 @@ func specs() map[actionID]commandSpec {
 		},
 		actionRenameUser: {
 			Title:       "Rename user",
-			Description: "Rename email and optionally mailbox path",
+			Description: "Rename email",
 			Fields: []formField{
 				{label: "Old email", placeholder: "old@example.com", required: true},
 				{label: "New email", placeholder: "new@example.com", required: true},
-				{label: "New mailbox path (optional)", placeholder: "example.com/newuser"},
 			},
 			RefreshAction: actionListUsers,
 			Action: func(ctx context.Context, app *App, v []string) (viewMode, string, [][]string, error) {
-				err := app.RenameUser(ctx, v[0], v[1], v[2])
+				err := app.RenameUser(ctx, v[0], v[1], "")
 				return viewLog, fmt.Sprintf("Renamed user: %s -> %s", v[0], v[1]), nil, err
 			},
 		},
