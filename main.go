@@ -53,7 +53,12 @@ import (
 // - Mail storage root defaults to /var/vmail
 // - vmail uid/gid defaults to 5000/5000
 //
-// Environment variables (.env next to the binary):
+// Configuration sources, in priority order:
+// - existing process environment
+// - /etc/mailctl/mailctl.conf
+// - .env next to the binary
+//
+// Supported keys:
 //   MAIL_DB_HOST=127.0.0.1
 //   MAIL_DB_PORT=5432
 //   MAIL_DB_NAME=mailserver
@@ -112,6 +117,9 @@ type Config struct {
 }
 
 func loadConfig() (Config, error) {
+	if err := loadSystemConfig(); err != nil {
+		return Config{}, err
+	}
 	if err := loadDotEnvFromExecutableDir(); err != nil {
 		return Config{}, err
 	}
@@ -140,6 +148,10 @@ func loadConfig() (Config, error) {
 	}, nil
 }
 
+func loadSystemConfig() error {
+	return loadEnvFile("/etc/mailctl/mailctl.conf")
+}
+
 func loadDotEnvFromExecutableDir() error {
 	execPath, err := os.Executable()
 	if err != nil {
@@ -147,12 +159,16 @@ func loadDotEnvFromExecutableDir() error {
 	}
 
 	envPath := filepath.Join(filepath.Dir(execPath), ".env")
-	file, err := os.Open(envPath)
+	return loadEnvFile(envPath)
+}
+
+func loadEnvFile(path string) error {
+	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("open %s: %w", envPath, err)
+		return fmt.Errorf("open %s: %w", path, err)
 	}
 	defer file.Close()
 
@@ -168,18 +184,18 @@ func loadDotEnvFromExecutableDir() error {
 
 		key, value, err := parseDotEnvLine(line)
 		if err != nil {
-			return fmt.Errorf("parse %s:%d: %w", envPath, lineNo, err)
+			return fmt.Errorf("parse %s:%d: %w", path, lineNo, err)
 		}
 		if key == "" || os.Getenv(key) != "" {
 			continue
 		}
 		if err := os.Setenv(key, value); err != nil {
-			return fmt.Errorf("set %s from %s: %w", key, envPath, err)
+			return fmt.Errorf("set %s from %s: %w", key, path, err)
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read %s: %w", envPath, err)
+		return fmt.Errorf("read %s: %w", path, err)
 	}
 
 	return nil

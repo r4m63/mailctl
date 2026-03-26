@@ -1,0 +1,57 @@
+Полный перезапуск тестовой Rocky Linux среды с нуля:
+
+docker compose -f test/init-script/docker-compose.rocky10.yml down
+docker compose -f test/init-script/docker-compose.rocky10.yml up -d
+
+
+Скопировать свежий mailctl-init.sh в контейнер:
+
+docker compose -f test/init-script/docker-compose.rocky10.yml cp mailctl-init.sh rocky10-mailctl:/root/mailctl-init.sh
+
+
+Запустить init-скрипт внутри контейнера:
+
+docker compose -f test/init-script/docker-compose.rocky10.yml exec -it rocky10-mailctl bash -lc 'chmod +x /root/mailctl-init.sh && FIREWALL_ENABLE=0 /root/mailctl-init.sh'
+
+
+Короткий сценарий в одну команду:
+
+docker compose -f test/init-script/docker-compose.rocky10.yml down && \
+docker compose -f test/init-script/docker-compose.rocky10.yml up -d && \
+docker compose -f test/init-script/docker-compose.rocky10.yml cp mailctl-init.sh rocky10-mailctl:/root/mailctl-init.sh && \
+docker compose -f test/init-script/docker-compose.rocky10.yml exec -it rocky10-mailctl bash -lc 'chmod +x /root/mailctl-init.sh && FIREWALL_ENABLE=0 /root/mailctl-init.sh'
+
+
+Что отвечать в интерактивном мастере для контейнерного теста:
+
+- Mail server hostname (FQDN):
+  можно указать что-то тестовое, например:
+  mail.test.local
+
+- TLS:
+  отвечайте No, если сейчас просто тестируете init-скрипт и у вас нет готовых cert/key
+
+- Firewall:
+  можно оставлять No или запускать с FIREWALL_ENABLE=0, как в командах выше
+
+
+Если изменили mailctl-init.sh локально:
+
+обязательно снова выполните:
+
+docker compose -f test/init-script/docker-compose.rocky10.yml cp mailctl-init.sh rocky10-mailctl:/root/mailctl-init.sh
+
+иначе контейнер будет запускать старую копию скрипта.
+
+
+Если хотите просто зайти в контейнер руками:
+
+docker compose -f test/init-script/docker-compose.rocky10.yml exec -it rocky10-mailctl bash
+
+
+Важно:
+
+- внутри контейнера скрипт может автоматически перейти в direct-режим запуска сервисов, если systemd/dbus недоступен
+- это нормально для контейнерного теста
+- такой тест нужен для проверки логики init-скрипта
+- для максимально честного production-теста лучше отдельная VM с Rocky Linux
